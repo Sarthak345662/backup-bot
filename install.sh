@@ -73,6 +73,7 @@ echo
 ask DISCORD_TOKEN "Discord bot token" "" 1 1
 ask OWNER_IDS "Your Discord user ID(s) (comma separated; they can run /backup and get the DM)" "" 0 1
 ask GOFILE_TOKEN "Gofile account token (optional, press Enter for guest uploads)" "" 1 0
+ask GUILD_ID "Discord server (guild) ID for INSTANT slash commands (right-click server > Copy Server ID; Enter to skip)" "" 0 0
 
 ask PANEL_DIR "Panel directory" "/var/www/pterodactyl"
 ask WINGS_CONFIG_DIR "Wings config directory" "/etc/pterodactyl"
@@ -98,6 +99,7 @@ umask 077
   echo "DISCORD_TOKEN=$(quote "$DISCORD_TOKEN")"
   echo "OWNER_IDS=$(quote "$OWNER_IDS")"
   echo "GOFILE_TOKEN=$(quote "$GOFILE_TOKEN")"
+  echo "GUILD_ID=$(quote "$GUILD_ID")"
   echo "PANEL_DIR=$(quote "$PANEL_DIR")"
   echo "WINGS_CONFIG_DIR=$(quote "$WINGS_CONFIG_DIR")"
   echo "WINGS_VOLUMES_DIR=$(quote "$WINGS_VOLUMES_DIR")"
@@ -138,7 +140,8 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now "$SERVICE"
+  systemctl enable "$SERVICE"
+  systemctl restart "$SERVICE"
   sleep 2
   echo
   echo "=== Done! The bot is running in the background (auto-starts on reboot). ==="

@@ -21,6 +21,8 @@ load_dotenv()
 TOKEN = os.environ["DISCORD_TOKEN"]
 OWNER_IDS = {int(x) for x in os.environ["OWNER_IDS"].split(",") if x.strip()}
 GOFILE_TOKEN = os.getenv("GOFILE_TOKEN", "")  # optional: your Gofile account token
+# optional: your Discord server (guild) ID -> slash commands appear instantly
+GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
 
 PANEL_DIR = os.getenv("PANEL_DIR", "/var/www/pterodactyl")
 WINGS_CONFIG_DIR = os.getenv("WINGS_CONFIG_DIR", "/etc/pterodactyl")
@@ -181,9 +183,40 @@ async def backup(interaction: discord.Interaction, servers: bool = True):
         await interaction.user.send(f"❌ Backup failed: `{e}`")
 
 
+@tree.command(name="help", description="Show what this bot can do")
+async def help_command(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="VPS Backup Bot",
+        description="Backs up your panel and servers, uploads to Gofile and DMs you the link + password.",
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="/backup",
+        value="Backup the panel (files + database), Wings config, extra paths and **every server** on the panel.",
+        inline=False,
+    )
+    embed.add_field(
+        name="/backup servers:False",
+        value="Backup the panel only (skip game servers).",
+        inline=False,
+    )
+    embed.add_field(name="/help", value="Show this message.", inline=False)
+    embed.set_footer(text="Only authorised owners can run /backup. Make sure your DMs are open to receive the password.")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
 @client.event
 async def on_ready():
-    await tree.sync()
+    if GUILD_ID:
+        guild = discord.Object(id=GUILD_ID)
+        tree.copy_global_to(guild=guild)
+        await tree.sync(guild=guild)       # instant
+        tree.clear_commands(guild=None)    # remove old slow global copies (no duplicates)
+        await tree.sync()
+        print(f"Commands synced instantly to guild {GUILD_ID}")
+    else:
+        await tree.sync()                  # global: can take up to ~1 hour to appear
+        print("Commands synced globally (set GUILD_ID for instant commands)")
     print(f"Logged in as {client.user}")
 
 
