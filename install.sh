@@ -79,6 +79,7 @@ ask PANEL_DIR "Panel directory" "/var/www/pterodactyl"
 ask WINGS_CONFIG_DIR "Wings config directory" "/etc/pterodactyl"
 ask WINGS_VOLUMES_DIR "Wings server volumes directory" "/var/lib/pterodactyl/volumes"
 ask EXTRA_PATHS "Extra VPS paths to back up (comma separated, optional)" "/etc/nginx"
+ask MIGRATE_PATHS "Folders copied by /migrate (comma separated; Enter = built-in defaults: /home,/root,/opt,/srv,/var/www,/etc/pterodactyl,/var/lib/pterodactyl,/etc/nginx,/etc/letsencrypt)" ""
 
 # try to pre-fill DB details from the panel's own .env
 PANEL_ENV="$PANEL_DIR/.env"
@@ -104,6 +105,7 @@ umask 077
   echo "WINGS_CONFIG_DIR=$(quote "$WINGS_CONFIG_DIR")"
   echo "WINGS_VOLUMES_DIR=$(quote "$WINGS_VOLUMES_DIR")"
   echo "EXTRA_PATHS=$(quote "$EXTRA_PATHS")"
+  echo "MIGRATE_PATHS=$(quote "$MIGRATE_PATHS")"
   echo "DB_HOST=$(quote "$DB_HOST")"
   echo "DB_NAME=$(quote "$DB_NAME")"
   echo "DB_USER=$(quote "$DB_USER")"
