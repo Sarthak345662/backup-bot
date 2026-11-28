@@ -7,13 +7,14 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 import discord
 import requests
 from discord import app_commands
 from dotenv import load_dotenv
-from requests_toolbelt.multipart.encoder import MultipartEncoder
+from requests_toolbelt.multipart.encoder import MultipartEncoder, MultipartEncoderMonitor
 
 load_dotenv()
 
@@ -37,6 +38,77 @@ DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
 intents = discord.Intents.default()
 client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
+
+
+# ---------- live progress state (written by the worker thread, read by Discord) ----------
+class Progress:
+    def __init__(self):
+        self.steps: list[dict] = []   # {"name", "status": pending|active|done|failed|skipped, "note"}
+        self.fraction = 0.0           # progress inside the active step (0..1)
+        self.stage = "Starting..."
+        self.started = time.time()
+        self.uploaded = 0             # bytes uploaded so far
+        self.complete = False         # backup finished successfully
+        self.done = False             # worker finished (success or not)
+
+    def percent(self) -> float:
+        if self.complete:
+            return 1.0
+        if not self.steps:
+            return 0.0
+        finished = sum(1 for s in self.steps if s["status"] in ("done", "failed", "skipped"))
+        return min(1.0, (finished + self.fraction) / len(self.steps))
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def bar(p: float, width: int = 20) -> str:
+    filled = int(round(p * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+STATUS_EMOJI = {"pending": "⏳", "active": "🔄", "done": "✅", "failed": "❌", "skipped": "⚠️"}
+
+
+def progress_embed(p: Progress, title: str = "📦 Backup in progress",
+                   color: discord.Color | None = None) -> discord.Embed:
+    pct = p.percent()
+    embed = discord.Embed(
+        title=title,
+        description=f"`[{bar(pct)}]` **{pct * 100:.0f}%**\n{p.stage}",
+        color=color or discord.Color.blurple(),
+    )
+    done = [s for s in p.steps if s["status"] == "done"]
+    problems = [s for s in p.steps if s["status"] in ("failed", "skipped")]
+    active = [s for s in p.steps if s["status"] == "active"]
+    pending = [s for s in p.steps if s["status"] == "pending"]
+
+    lines = []
+    if done:
+        lines.append(f"✅ {len(done)} completed")
+    for s in problems[:5]:
+        lines.append(f"{STATUS_EMOJI[s['status']]} {s['name'][:50]} — {s.get('note', '')[:60]}")
+    if len(problems) > 5:
+        lines.append(f"…and {len(problems) - 5} more skipped/failed")
+    for s in active:
+        lines.append(f"🔄 {s['name'][:60]}")
+    for s in pending[:4]:
+        lines.append(f"⏳ {s['name'][:60]}")
+    if len(pending) > 4:
+        lines.append(f"⏳ …and {len(pending) - 4} more waiting")
+
+    finished = len(done) + len(problems)
+    embed.add_field(name=f"Steps ({finished}/{len(p.steps)})",
+                    value="\n".join(lines)[:1024] or "—", inline=False)
+    elapsed = int(time.time() - p.started)
+    embed.set_footer(text=f"Elapsed {elapsed // 60:02d}:{elapsed % 60:02d}  •  Uploaded {human(p.uploaded)}")
+    return embed
 
 
 # ---------- helpers (blocking, run in a thread) ----------
@@ -79,44 +151,112 @@ def make_tar(dest: Path, sources: list[tuple[str, str]]) -> None:
                 tar.add(path, arcname=arcname)
 
 
-def upload_file(path: Path, folder_id: str | None, token: str | None) -> dict:
-    fields = {"file": (path.name, open(path, "rb"), "application/gzip")}
-    if folder_id:
-        fields["folderId"] = folder_id
-    encoder = MultipartEncoder(fields=fields)
-    headers = {"Content-Type": encoder.content_type}
+# ---------- Gofile ----------
+_UPLOAD_URL: str | None = None  # remembered once an endpoint works
+
+
+def _upload_candidates() -> list[str]:
+    """Gofile has changed its upload URL several times, so try the known ones in order."""
+    if _UPLOAD_URL:
+        return [_UPLOAD_URL]
+    cands = ["https://upload.gofile.io/uploadfile"]
+    try:
+        r = requests.get("https://api.gofile.io/servers", timeout=30)
+        for srv in r.json().get("data", {}).get("servers", [])[:2]:
+            cands.append(f"https://{srv['name']}.gofile.io/contents/uploadfile")
+    except Exception:
+        pass
+    cands.append("https://store1.gofile.io/contents/uploadfile")
+    return cands
+
+
+def upload_file(path: Path, folder_id: str | None, token: str | None, on_fraction=None) -> dict:
+    global _UPLOAD_URL
     token = token or GOFILE_TOKEN
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    r = requests.post("https://upload.gofile.io/uploads", data=encoder,
-                      headers=headers, timeout=None)
-    r.raise_for_status()
-    return r.json()["data"]
+    last_error: Exception | None = None
+
+    for url in _upload_candidates():
+        with open(path, "rb") as fh:
+            fields = {"file": (path.name, fh, "application/gzip")}
+            if folder_id:
+                fields["folderId"] = folder_id
+            encoder = MultipartEncoder(fields=fields)
+
+            def callback(monitor):
+                if on_fraction:
+                    on_fraction(monitor.bytes_read / max(monitor.len, 1))
+
+            monitor = MultipartEncoderMonitor(encoder, callback)
+            headers = {"Content-Type": monitor.content_type}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            try:
+                r = requests.post(url, data=monitor, headers=headers, timeout=None)
+            except requests.RequestException as e:
+                last_error = e
+                continue
+
+        if r.status_code in (404, 405, 410):
+            last_error = RuntimeError(f"{r.status_code} at {url}")
+            continue
+        r.raise_for_status()
+        j = r.json()
+        if j.get("status") != "ok":
+            raise RuntimeError(f"Gofile error: {j.get('status')}")
+        _UPLOAD_URL = url
+        return j["data"]
+
+    raise RuntimeError(f"All Gofile upload endpoints failed ({last_error})")
 
 
 def set_password(folder_id: str, token: str, password: str) -> None:
     r = requests.put(
         f"https://api.gofile.io/contents/{folder_id}/update",
         headers={"Authorization": f"Bearer {token}"},
-        json={"attribute": "password", "attributeValue": password},
+        json={"token": token, "attribute": "password", "attributeValue": password},
         timeout=60,
     )
     r.raise_for_status()
+    try:
+        status = r.json().get("status")
+    except ValueError:
+        return
+    if status not in (None, "ok"):
+        raise RuntimeError(f"Could not set the Gofile password ({status})")
 
 
-def run_backup(include_servers: bool) -> dict:
+# ---------- the backup job ----------
+def run_backup(include_servers: bool, prog: Progress) -> dict:
     workdir = Path(tempfile.mkdtemp(prefix="vpsbackup-"))
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    done, failed = [], []
+    notes: list[str] = []
     try:
-        # 1) panel: files + database + wings config + extra paths
+        servers: list[tuple[str, str]] = []
+        if include_servers:
+            prog.stage = "Reading the server list from the panel database..."
+            try:
+                servers = get_servers()
+            except Exception as e:
+                notes.append(f"Could not read the server list ({e})")
+
+        prog.steps = [{"name": "Panel + Wings config", "status": "pending"}] + [
+            {"name": name, "status": "pending", "uuid": uuid} for uuid, name in servers
+        ]
+
+        # ---- step 0: panel files + database + wings config + extra paths ----
+        step = prog.steps[0]
+        step["status"], prog.fraction = "active", 0.0
+
+        prog.stage = "Dumping the panel database..."
         db_dump = workdir / "panel-database.sql"
         try:
             dump_database(db_dump)
         except Exception as e:
             db_dump.write_text(f"-- database dump failed: {e}\n")
-            failed.append(f"panel database dump ({e})")
+            notes.append(f"Panel database dump failed ({e})")
+        prog.fraction = 0.1
 
+        prog.stage = "Compressing panel files and Wings config..."
         panel_tar = workdir / f"panel-{stamp}.tar.gz"
         make_tar(panel_tar, [
             (str(db_dump), "panel-database.sql"),
@@ -124,63 +264,128 @@ def run_backup(include_servers: bool) -> dict:
             (WINGS_CONFIG_DIR, "wings-config"),
             *[(p, f"extra/{Path(p).name}") for p in EXTRA_PATHS],
         ])
-        data = upload_file(panel_tar, None, None)  # creates the folder
+        prog.fraction = 0.3
+
+        prog.stage = f"Uploading panel backup to Gofile ({human(panel_tar.stat().st_size)})..."
+        data = upload_file(panel_tar, None, None,
+                           lambda f: setattr(prog, "fraction", 0.3 + 0.7 * f))
+        prog.uploaded += panel_tar.stat().st_size
         folder_id = data["parentFolder"]
         token = GOFILE_TOKEN or data.get("guestToken", "")
         link = data["downloadPage"]
-        done.append("panel")
         panel_tar.unlink(missing_ok=True)
         db_dump.unlink(missing_ok=True)
+        step["status"], prog.fraction = "done", 0.0
 
-        # 2) every server on the panel, one archive each (archive -> upload -> delete)
-        if include_servers:
+        # ---- one step per server (compress -> upload -> delete) ----
+        for step in prog.steps[1:]:
+            name, uuid = step["name"], step["uuid"]
+            vol = Path(WINGS_VOLUMES_DIR) / uuid
+            if not vol.exists():
+                step["status"], step["note"] = "skipped", "not on this node"
+                continue
+
+            step["status"], prog.fraction = "active", 0.0
+            archive = workdir / f"server-{safe_name(name)}-{uuid[:8]}-{stamp}.tar.gz"
             try:
-                servers = get_servers()
+                prog.stage = f"Compressing server: {name}..."
+                make_tar(archive, [(str(vol), safe_name(name))])
+                prog.fraction = 0.3
+                size = archive.stat().st_size
+                prog.stage = f"Uploading server: {name} ({human(size)})..."
+                upload_file(archive, folder_id, token,
+                            lambda f: setattr(prog, "fraction", 0.3 + 0.7 * f))
+                prog.uploaded += size
+                step["status"] = "done"
             except Exception as e:
-                servers = []
-                failed.append(f"server list ({e})")
-            for uuid, name in servers:
-                vol = Path(WINGS_VOLUMES_DIR) / uuid
-                if not vol.exists():
-                    failed.append(f"{name} (not on this node)")
-                    continue
-                archive = workdir / f"server-{safe_name(name)}-{uuid[:8]}-{stamp}.tar.gz"
-                try:
-                    make_tar(archive, [(str(vol), safe_name(name))])
-                    upload_file(archive, folder_id, token)
-                    done.append(name)
-                except Exception as e:
-                    failed.append(f"{name} ({e})")
-                finally:
-                    archive.unlink(missing_ok=True)
+                step["status"], step["note"] = "failed", str(e)
+            finally:
+                archive.unlink(missing_ok=True)
+                prog.fraction = 0.0
 
-        # 3) password-protect the whole folder
+        # ---- lock the folder ----
+        prog.stage = "Locking the Gofile folder with a password..."
         password = secrets.token_urlsafe(12)
         set_password(folder_id, token, password)
-        return {"link": link, "password": password, "done": done, "failed": failed}
+        prog.complete = True
+        prog.stage = "All done!"
+        return {"link": link, "password": password, "notes": notes}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)  # never leave backups on disk
 
 
 # ---------- discord ----------
-@tree.command(name="backup", description="Backup panel + all its servers, upload to Gofile, DM the password")
+_running = False
+
+
+@tree.command(name="backup", description="Back up the panel and all its servers, upload to Gofile, DM the password")
 @app_commands.describe(servers="Also back up every server running on the panel (default: yes)")
 async def backup(interaction: discord.Interaction, servers: bool = True):
+    global _running
     if interaction.user.id not in OWNER_IDS:
-        await interaction.response.send_message("Not allowed.", ephemeral=True)
+        await interaction.response.send_message("You are not allowed to use this command.", ephemeral=True)
+        return
+    if _running:
+        await interaction.response.send_message("A backup is already running. Please wait for it to finish.",
+                                                ephemeral=True)
         return
 
-    await interaction.response.send_message(
-        "Backup start ho gaya. Complete hone pe DM karunga.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    prog = Progress()
     try:
-        r = await asyncio.to_thread(run_backup, servers)
-        msg = (f"✅ **Backup finished**\nLink: {r['link']}\nPassword: `{r['password']}`\n"
-               f"Backed up ({len(r['done'])}): {', '.join(r['done'])}")
-        if r["failed"]:
-            msg += "\n⚠️ Failed/skipped:\n" + "\n".join(f"- {f}" for f in r["failed"])
-        await interaction.user.send(msg[:1990])
+        msg = await interaction.user.send(embed=progress_embed(prog))
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "❌ I can't DM you. Enable *Direct Messages* from server members in this server's privacy settings, "
+            "then try again.", ephemeral=True)
+        return
+
+    _running = True
+    await interaction.followup.send("✅ Backup started! Follow the live progress in your DMs.", ephemeral=True)
+
+    async def updater():
+        while not prog.done:
+            try:
+                await msg.edit(embed=progress_embed(prog))
+            except discord.HTTPException:
+                pass
+            await asyncio.sleep(3)
+
+    task = asyncio.create_task(updater())
+    try:
+        result = await asyncio.to_thread(run_backup, servers, prog)
+        prog.done = True
+        await task
+        await msg.edit(embed=progress_embed(prog, "✅ Backup complete", discord.Color.green()))
+
+        steps = prog.steps
+        ok = sum(1 for s in steps if s["status"] == "done")
+        bad = [s for s in steps if s["status"] in ("failed", "skipped")]
+        elapsed = int(time.time() - prog.started)
+        embed = discord.Embed(title="🔐 Your backup is ready", color=discord.Color.green())
+        embed.add_field(name="Link", value=result["link"], inline=False)
+        embed.add_field(name="Password", value=f"||`{result['password']}`||", inline=False)
+        embed.add_field(name="Summary",
+                        value=f"{ok}/{len(steps)} backed up • {human(prog.uploaded)} • "
+                              f"{elapsed // 60}m {elapsed % 60}s",
+                        inline=False)
+        issues = [f"• {s['name'][:50]}: {s.get('note', '')[:70]}" for s in bad[:8]] + \
+                 [f"• {n[:100]}" for n in result["notes"]]
+        if issues:
+            embed.add_field(name="⚠️ Warnings", value="\n".join(issues)[:1024], inline=False)
+        embed.set_footer(text="Keep this link and password private — the backup contains secrets.")
+        await interaction.user.send(embed=embed)
     except Exception as e:
-        await interaction.user.send(f"❌ Backup failed: `{e}`")
+        prog.done = True
+        await task
+        prog.stage = "Failed"
+        try:
+            await msg.edit(embed=progress_embed(prog, "❌ Backup failed", discord.Color.red()))
+        except discord.HTTPException:
+            pass
+        await interaction.user.send(f"❌ Backup failed: `{str(e)[:1500]}`")
+    finally:
+        _running = False
 
 
 @tree.command(name="help", description="Show what this bot can do")
@@ -192,16 +397,13 @@ async def help_command(interaction: discord.Interaction):
     )
     embed.add_field(
         name="/backup",
-        value="Backup the panel (files + database), Wings config, extra paths and **every server** on the panel.",
+        value="Back up the panel (files + database), Wings config, extra paths and **every server** on the panel. "
+              "You get a live progress bar in your DMs.",
         inline=False,
     )
-    embed.add_field(
-        name="/backup servers:False",
-        value="Backup the panel only (skip game servers).",
-        inline=False,
-    )
+    embed.add_field(name="/backup servers:False", value="Back up the panel only (skip game servers).", inline=False)
     embed.add_field(name="/help", value="Show this message.", inline=False)
-    embed.set_footer(text="Only authorised owners can run /backup. Make sure your DMs are open to receive the password.")
+    embed.set_footer(text="Only authorised owners can run /backup. Keep your DMs open to receive the password.")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
