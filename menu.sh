@@ -25,6 +25,8 @@ need_installed() {
 # .env, data/ and venv/ are not tracked, so they are never touched.
 sync_repo() {
   [ -d "$APP_DIR/.git" ] || return 1
+  # chmod +x on the scripts makes git think they were edited -> that is what blocked "git pull" before
+  git -C "$APP_DIR" config core.fileMode false
   git -C "$APP_DIR" fetch --quiet origin || { echo "   (cannot reach GitHub)"; return 1; }
   local target=""
   if git -C "$APP_DIR" rev-parse --verify -q '@{u}' >/dev/null 2>&1; then
