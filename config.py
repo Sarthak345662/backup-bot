@@ -33,11 +33,27 @@ DB_ENABLED = (_db_flag in ("1", "true", "yes", "on")) if _db_flag else bool(DB_P
 # where temporary archives are written before upload (needs room for the biggest server)
 BACKUP_TMP_DIR = os.getenv("BACKUP_TMP_DIR", "").strip() or None
 
-# speed: how many archives are compressed + uploaded at the same time, and gzip level (1 = fastest)
-BACKUP_PARALLEL = max(1, min(8, int(os.getenv("BACKUP_PARALLEL", "3") or 3))) \
-    if os.getenv("BACKUP_PARALLEL", "3").strip().isdigit() else 3
-BACKUP_LEVEL = max(1, min(9, int(os.getenv("BACKUP_LEVEL", "1") or 1))) \
-    if os.getenv("BACKUP_LEVEL", "1").strip().isdigit() else 1
+def _int_env(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.getenv(name, "").strip()
+    try:
+        val = int(raw) if raw else default
+    except ValueError:
+        val = default
+    return max(lo, min(hi, val))
+
+
+# speed settings
+# BACKUP_PARALLEL : how many archives are compressed at the same time (CPU / disk read bound)
+# UPLOAD_PARALLEL : how many upload connections run at the same time (network bound; one TCP
+#                   connection rarely reaches 100 MB/s, so several are used together)
+# BACKUP_PART_MB  : every archive is cut into parts of this size; each part starts uploading the
+#                   moment it is complete while the rest of the archive is still being compressed
+# BACKUP_LEVEL    : gzip level (1 = fastest)
+_cpus = os.cpu_count() or 2
+BACKUP_PARALLEL = _int_env("BACKUP_PARALLEL", min(4, _cpus), 1, 16)
+UPLOAD_PARALLEL = _int_env("UPLOAD_PARALLEL", 8, 1, 32)
+BACKUP_PART_MB = _int_env("BACKUP_PART_MB", 256, 32, 4096)
+BACKUP_LEVEL = _int_env("BACKUP_LEVEL", 1, 1, 9)
 
 # folders copied by /migrate (comma separated); empty = built-in defaults
 MIGRATE_PATHS = [p.strip() for p in os.getenv("MIGRATE_PATHS", "").split(",") if p.strip()]

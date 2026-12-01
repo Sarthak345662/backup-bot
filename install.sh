@@ -123,7 +123,9 @@ ask DB_HOST "Database host" "$d_host"
 ask DB_NAME "Database name" "$d_name"
 ask DB_USER "Database user" "$d_user"
 ask DB_PASS "Database password (optional)" "$d_pass" 1
-ask BACKUP_PARALLEL "How many archives to compress+upload at the same time (1-8; more = faster but more CPU/disk)" "3"
+ask BACKUP_PARALLEL "How many archives to compress at the same time (1-16; about 1 per 2 CPU cores)" "4"
+ask UPLOAD_PARALLEL "How many upload connections at the same time (1-32; more = faster until your line is full)" "8"
+ask BACKUP_PART_MB "Size of each upload part in MB (32-4096; smaller = more parallel, needs less temp disk)" "256"
 ask BACKUP_TMP_DIR "Temp folder for archives (needs free space for your biggest server; Enter = system /tmp)" ""
 
 # ---------- write .env ----------
@@ -144,6 +146,8 @@ umask 077
   echo "DB_PASS=$(quote "$DB_PASS")"
   echo "BACKUP_TMP_DIR=$(quote "$BACKUP_TMP_DIR")"
   echo "BACKUP_PARALLEL=$(quote "$BACKUP_PARALLEL")"
+  echo "UPLOAD_PARALLEL=$(quote "$UPLOAD_PARALLEL")"
+  echo "BACKUP_PART_MB=$(quote "$BACKUP_PART_MB")"
   echo "BACKUP_LEVEL='1'"
 } > .env
 chmod 600 .env

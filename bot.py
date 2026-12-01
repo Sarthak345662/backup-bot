@@ -68,7 +68,7 @@ def spawn(coro) -> None:
 # ---------- animation helpers ----------
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 PULSE = [0x5865F2, 0x6A5BF5, 0x8B5CF6, 0x6A5BF5]
-PHASE = {"compress": ("🗜️", "Compressing"), "upload": ("📤", "Uploading"), "database": ("🗄️", "Dumping database")}
+PHASE = {"compress": ("🗜️", "Compressing"), "stream": ("🚀", "Compressing + uploading"), "upload": ("📤", "Uploading"), "database": ("🗄️", "Dumping database")}
 
 
 def spin(t: int) -> str:
@@ -473,7 +473,7 @@ async def backup(interaction: discord.Interaction, servers: bool = True, panel: 
         extra = f" and **{len(owners)} owner(s)**" if owners else ""
         embed = note_embed(
             "🚀 Backup started",
-            f"**{scope_text(servers, panel)}** • up to {C.BACKUP_PARALLEL} at the same time\n"
+            f"**{scope_text(servers, panel)}** • {C.UPLOAD_PARALLEL} upload connections at once\n"
             f"Live progress: this channel + your DMs.\nThe link and password will be DMed to you{extra}.",
             discord.Color.green())
     await interaction.followup.send(embed=embed, ephemeral=True)
@@ -623,7 +623,7 @@ async def status_command(interaction: discord.Interaction):
     embed.add_field(name="🎮 Wings servers",
                     value=f"{len(found)} found • names {'✅ from Wings' if api_ok else '⚠️ API not reachable'}",
                     inline=True)
-    embed.add_field(name="⚡ Speed", value=f"{C.BACKUP_PARALLEL} parallel • gzip level {C.BACKUP_LEVEL}", inline=True)
+    embed.add_field(name="⚡ Speed", value=f"{C.BACKUP_PARALLEL} compressing • {C.UPLOAD_PARALLEL} uploads • {C.BACKUP_PART_MB} MB parts", inline=True)
     if du:
         embed.add_field(name="💾 Disk (/)", value=f"{human(du.used)} used of {human(du.total)} "
                                                   f"({human(du.free)} free)", inline=False)
@@ -827,7 +827,7 @@ def help_page(key: str, level: str) -> discord.Embed:
             "`servers:False` — panel only\n"
             "`panel:False` — servers only (no panel or database needed)\n\n"
             "**How it works**\n"
-            f"⚡ Up to **{C.BACKUP_PARALLEL} archives** are compressed and uploaded at the same time\n"
+            f"⚡ Archives are cut into **{C.BACKUP_PART_MB} MB parts** that upload while the rest is still compressing, over **{C.UPLOAD_PARALLEL} connections** at once\n"
             "🗜️ Multi-core compression (pigz) when installed\n"
             "📁 One password-protected Gofile folder with an **index file** (server name → archive)\n"
             "🎞️ Live animated progress in the channel (names hidden) and in your DMs\n\n"
@@ -876,7 +876,7 @@ def help_page(key: str, level: str) -> discord.Embed:
             "🔓 Keep **Direct Messages** open — links and passwords are only sent by DM.\n"
             "🔐 Backups contain secrets (panel `.env`, Wings token). Keep the link and password private.\n"
             "💾 Set `BACKUP_TMP_DIR` to a folder with free space for your biggest server.\n"
-            "⚡ Tune speed with `BACKUP_PARALLEL` (default 3) and `BACKUP_LEVEL` (1 = fastest).\n"
+            "⚡ Tune speed with `UPLOAD_PARALLEL`, `BACKUP_PARALLEL`, `BACKUP_PART_MB` and `BACKUP_LEVEL` (1 = fastest).\n"
             "🟥 The bot stays on **Do Not Disturb** — that's normal.\n"
             "🗄️ The panel database is optional; server backups never need it.")
     else:

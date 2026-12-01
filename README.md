@@ -6,16 +6,32 @@ Discord bot that backs up **every server running on your Wings node - one separa
 
 1. The bot lists the server folders in the Wings volumes folder (read from `WINGS_VOLUMES_DIR`, or from `system.data` in Wings' `config.yml`).
 2. Server **names** come from Wings' own local API (the node token in `config.yml`). If the API is not reachable, the panel database is used when configured; if neither works the server is named `unnamed-<uuid>`.
-3. Each server is compressed on its own (`server-<name>-<uuid8>-<time>.tar.gz`) and uploaded into the Gofile folder.
+3. Each server is compressed on its own (`server-<name>-<uuid8>-<time>.tar.gz`, split into `.partNNN` files when large) and uploaded into the Gofile folder.
 4. A file `00-BACKUP-INDEX.txt` in the same folder lists *server name -> UUID -> archive file -> size -> status*. Every archive also contains a `BACKUP-INFO.txt` with the server name, UUID and restore command.
 
 Running servers are archived live (files that change during the backup are handled safely).
 
 ## Speed
 
-- Several archives are compressed **and** uploaded at the same time (`BACKUP_PARALLEL`, default 3).
+How a backup is made fast:
+
+- **Compress and upload overlap.** Every archive is streamed through `tar` + `pigz` and cut into parts (`BACKUP_PART_MB`, default 256 MB). Each part starts uploading the moment it is complete, while the rest is still being compressed - nothing waits for a whole archive to finish.
+- **Many upload connections.** Parts go out over `UPLOAD_PARALLEL` connections at once (default 8). One TCP connection rarely reaches 100 MB/s; several together can fill the line, and even a single huge server uses all of them.
+- **Biggest servers first**, so nothing large is left running alone at the end.
+- **Little disk space needed**: a part file is deleted right after it is uploaded (at most `UPLOAD_PARALLEL + BACKUP_PARALLEL` parts exist at once).
 - Compression uses **pigz** (all CPU cores) when installed - the installer adds it - else `gzip -1`.
-- `BACKUP_LEVEL` (1 = fastest, default) and `BACKUP_TMP_DIR` (folder with free space) can be changed in `.env`.
+- Tunable in `.env`: `BACKUP_PARALLEL` (archives compressed at once), `UPLOAD_PARALLEL`, `BACKUP_PART_MB`, `BACKUP_LEVEL` (1 = fastest), `BACKUP_TMP_DIR` (use a fast disk).
+
+**What limits the real speed.** The bot can only go as fast as the slowest part of the chain: the VPS network port (100 MB/s needs a 1 Gbit/s port or better), Gofile's own limits (a `GOFILE_TOKEN` account is usually faster and more stable than guest uploads), the disk read speed and the CPU. As a rule of thumb, 100 MB/s for 5 minutes is about 30 GB of *compressed* data. Run `python3 speedtest.py` on the VPS to measure what your line really delivers and to find the best `UPLOAD_PARALLEL`.
+
+**Restoring a split archive.** Big archives are uploaded as `<name>.tar.gz.part001`, `.part002`, ... Download all parts of one server, then:
+
+```bash
+mkdir -p /var/lib/pterodactyl/volumes/<uuid>
+cat <name>.tar.gz.part* | tar -xzp --strip-components=1 -C /var/lib/pterodactyl/volumes/<uuid>
+```
+
+A server that fits in one part is a plain `<name>.tar.gz`.
 
 ## Who gets the backup details
 
