@@ -294,7 +294,7 @@ def make_handler(session: MigrationSession):
             self._text(200, f'echo "{why}"\nexit 1\n')
 
         def do_GET(self):
-            m = re.fullmatch(r"/r/([\w-]+)/restore\.sh", self.path)
+            m = re.fullmatch(r"/r/([\w-]+)/restore\.sh", self.path, re.ASCII)
             if m:
                 if session.cancelled or session.stopped:
                     return self._refuse_script("This migration session is closed. Start a new one with /migrate start.")
@@ -306,7 +306,7 @@ def make_handler(session: MigrationSession):
                 return self._text(200, session.restore_script(d))
             if session.cancelled or session.stopped:
                 return self._text(410, "This migration session is closed.\n")
-            m = re.fullmatch(r"/d/([\w-]+)", self.path)
+            m = re.fullmatch(r"/d/([\w-]+)", self.path, re.ASCII)
             if m:
                 d = session.find(m.group(1))
                 if not d or d.state == "done":
@@ -315,7 +315,7 @@ def make_handler(session: MigrationSession):
             self._text(404, "Not found.\n")
 
         def do_POST(self):
-            m = re.fullmatch(r"/done/([\w-]+)", self.path)
+            m = re.fullmatch(r"/done/([\w-]+)", self.path, re.ASCII)
             d = session.find(m.group(1)) if m else None
             if d and d.state in ("sent", "downloading"):
                 d.state = "done"
@@ -361,6 +361,7 @@ def make_handler(session: MigrationSession):
                            if isinstance(e, (BrokenPipeError, ConnectionResetError)) else str(e))
                 if proc and proc.poll() is None:
                     proc.kill()
+                    proc.wait()     # don't leave a zombie tar process behind
             finally:
                 d.active = False
                 if proc and proc.stdout:

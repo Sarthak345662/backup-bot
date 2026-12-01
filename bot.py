@@ -7,6 +7,7 @@ import discord
 from discord import app_commands
 
 import config as C
+import wings
 from backup import Progress, bar, human, run_backup
 from migrate import MigrationSession, parse_paths, DEFAULT_PATHS
 from store import Store
@@ -20,7 +21,18 @@ START_TIME = time.time()
 
 class Bot(discord.Client):
     async def setup_hook(self):
-        asyncio.create_task(scheduler())
+        # runs ONCE (on_ready can fire again after every reconnect, which used to wipe the commands)
+        if C.GUILD_ID:
+            guild = discord.Object(id=C.GUILD_ID)
+            tree.copy_global_to(guild=guild)
+            await tree.sync(guild=guild)       # instant
+            tree.clear_commands(guild=None)    # remove old slow global copies (no duplicates)
+            await tree.sync()
+            log.info("Commands synced instantly to guild %s", C.GUILD_ID)
+        else:
+            await tree.sync()                  # global: can take up to ~1 hour to appear
+            log.info("Commands synced globally (set GUILD_ID for instant commands)")
+        spawn(scheduler())
 
 
 intents = discord.Intents.default()
@@ -142,40 +154,44 @@ def migration_embed(s: MigrationSession, title: str = "🚚 VPS migration",
 
 # ---------- backup job ----------
 async def start_backup_job(channel, recipient_ids: list[int], include_servers: bool,
-                           title: str = "Backup") -> str:
+                           title: str = "Backup", include_panel: bool = True) -> str:
     """Returns 'ok', 'busy' or 'nodm'. Progress goes to the channel (masked) and to a DM (full)."""
     global _running
     if _running:
         return "busy"
     _running = True
-    prog = Progress()
-    heading = f"📦 {title} in progress"
+    try:
+        prog = Progress()
+        heading = f"📦 {title} in progress"
 
-    dm_user = dm_msg = None
-    for uid in recipient_ids:
-        try:
-            user = client.get_user(uid) or await client.fetch_user(uid)
-            dm_msg = await user.send(embed=progress_embed(prog, heading))
-            dm_user = user
-            break
-        except discord.HTTPException:
-            continue
-    if dm_user is None:
-        _running = False
-        return "nodm"
+        dm_user = dm_msg = None
+        for uid in recipient_ids:
+            try:
+                user = client.get_user(uid) or await client.fetch_user(uid)
+                dm_msg = await user.send(embed=progress_embed(prog, heading))
+                dm_user = user
+                break
+            except discord.HTTPException:
+                continue
+        if dm_user is None:
+            _running = False
+            return "nodm"
 
-    ch_msg = None
-    if channel is not None:
-        try:
-            ch_msg = await channel.send(embed=progress_embed(prog, heading, public=True))
-        except discord.HTTPException:
-            ch_msg = None
+        ch_msg = None
+        if channel is not None:
+            try:
+                ch_msg = await channel.send(embed=progress_embed(prog, heading, public=True))
+            except discord.HTTPException:
+                ch_msg = None
 
-    spawn(_backup_job(prog, title, include_servers, dm_user, dm_msg, ch_msg))
-    return "ok"
+        spawn(_backup_job(prog, title, include_servers, include_panel, dm_user, dm_msg, ch_msg))
+        return "ok"
+    except BaseException:
+        _running = False        # never leave the bot stuck on "backup running"
+        raise
 
 
-async def _backup_job(prog, title, include_servers, dm_user, dm_msg, ch_msg):
+async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_msg, ch_msg):
     global _running
 
     async def updater():
@@ -191,7 +207,7 @@ async def _backup_job(prog, title, include_servers, dm_user, dm_msg, ch_msg):
 
     upd = asyncio.create_task(updater())
     try:
-        result = await asyncio.to_thread(run_backup, include_servers, prog)
+        result = await asyncio.to_thread(run_backup, include_servers, prog, include_panel)
         prog.done = True
         await upd
 
@@ -208,8 +224,11 @@ async def _backup_job(prog, title, include_servers, dm_user, dm_msg, ch_msg):
         bad = [s for s in steps if s["status"] in ("failed", "skipped")]
         elapsed = int(time.time() - prog.started)
         embed = discord.Embed(title="🔐 Your backup is ready", color=discord.Color.green())
-        embed.add_field(name="Link", value=result["link"], inline=False)
-        embed.add_field(name="Password", value=f"||`{result['password']}`||", inline=False)
+        embed.add_field(name="Link", value=result["link"] or "—", inline=False)
+        embed.add_field(name="Password",
+                        value=(f"||`{result['password']}`||" if result["password"]
+                               else "⚠️ Could not be set — the folder is NOT password protected"),
+                        inline=False)
         embed.add_field(name="Summary",
                         value=f"{ok}/{len(steps)} backed up • {human(prog.uploaded)} • "
                               f"{elapsed // 60}m {elapsed % 60}s",
@@ -219,9 +238,18 @@ async def _backup_job(prog, title, include_servers, dm_user, dm_msg, ch_msg):
         if issues:
             embed.add_field(name="⚠️ Warnings", value="\n".join(issues)[:1024], inline=False)
         embed.set_footer(text="Keep this link and password private — the backup contains secrets.")
-        await dm_user.send(embed=embed)
         store.record_backup({"time": time.time(), "ok": True, "size": prog.uploaded,
                              "steps": len(steps), "title": title})
+        try:
+            await dm_user.send(embed=embed)
+        except discord.HTTPException:
+            log.exception("backup finished but the DM with the link could not be sent")
+            if ch_msg is not None:
+                try:
+                    await ch_msg.channel.send("⚠️ Backup finished, but I couldn't DM the link. "
+                                              "Enable DMs from server members and run `/backup` again.")
+                except discord.HTTPException:
+                    pass
     except Exception as e:
         log.exception("backup failed")
         prog.done = True
@@ -258,7 +286,8 @@ async def scheduler():
                     except discord.HTTPException:
                         channel = None
                 recipients = [s["user_id"]] + [o for o in C.OWNER_IDS if o != s["user_id"]]
-                status = await start_backup_job(channel, recipients, s["include_servers"], "Scheduled backup")
+                status = await start_backup_job(channel, recipients, s["include_servers"], "Scheduled backup",
+                                                s.get("include_panel", True))
                 if status == "nodm" and channel is not None:
                     try:
                         await channel.send("❌ Scheduled backup skipped: I couldn't DM anyone to deliver the "
@@ -271,13 +300,17 @@ async def scheduler():
 
 
 # ---------- /backup ----------
-@tree.command(name="backup", description="Back up the panel and all its servers, upload to Gofile, DM the password")
-@app_commands.describe(servers="Also back up every server running on the panel (default: yes)")
-async def backup(interaction: discord.Interaction, servers: bool = True):
+@tree.command(name="backup", description="Back up every Wings server (one archive each) to Gofile, DM the password")
+@app_commands.describe(servers="Back up every server on this Wings node, one archive per server (default: yes)",
+                       panel="Also back up the panel files + Wings config (+ database if configured) (default: yes)")
+async def backup(interaction: discord.Interaction, servers: bool = True, panel: bool = True):
     if not await require_admin(interaction):
         return
+    if not servers and not panel:
+        await reply(interaction, "Choose at least one: `servers` or `panel`.")
+        return
     await interaction.response.defer(ephemeral=True)
-    status = await start_backup_job(interaction.channel, [interaction.user.id], servers, "Backup")
+    status = await start_backup_job(interaction.channel, [interaction.user.id], servers, "Backup", panel)
     if status == "busy":
         await interaction.followup.send("⏳ A backup is already running. Please wait for it to finish.", ephemeral=True)
     elif status == "nodm":
@@ -289,20 +322,47 @@ async def backup(interaction: discord.Interaction, servers: bool = True):
                                         ephemeral=True)
 
 
+def scope_text(servers: bool, panel: bool) -> str:
+    if servers and panel:
+        return "all servers + panel"
+    return "all servers" if servers else "panel only"
+
+
+# ---------- /servers ----------
+@tree.command(name="servers", description="List the servers found on this Wings node")
+async def servers_command(interaction: discord.Interaction):
+    if not await require_admin(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    found, notes = await asyncio.to_thread(wings.discover_servers)
+    lines = [f"{i}. **{s['name'][:50]}** — `{s['state']}` — `{s['uuid'][:8]}`" for i, s in enumerate(found[:40], 1)]
+    if len(found) > 40:
+        lines.append(f"…and {len(found) - 40} more")
+    embed = discord.Embed(title=f"🖥️ Servers on this node ({len(found)})",
+                          description="\n".join(lines)[:4000] or "No servers found.",
+                          color=discord.Color.blurple())
+    if notes:
+        embed.add_field(name="Notes", value="\n".join(f"• {n}" for n in notes)[:1024], inline=False)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
 # ---------- /schedule ----------
 schedule_group = app_commands.Group(name="schedule", description="Automatic backups")
 
 
 @schedule_group.command(name="set", description="Run a backup automatically every N hours (e.g. 2 or 3)")
-@app_commands.describe(hours="Interval in hours (0.5 - 168)", servers="Include every server (default: yes)")
+@app_commands.describe(hours="Interval in hours (0.5 - 168)", servers="Include every server (default: yes)",
+                       panel="Include the panel + Wings config (default: yes)")
 async def schedule_set(interaction: discord.Interaction, hours: app_commands.Range[float, 0.5, 168.0],
-                       servers: bool = True):
+                       servers: bool = True, panel: bool = True):
     if not await require_admin(interaction):
         return
-    s = store.set_schedule(float(hours), interaction.channel_id or 0, interaction.user.id, servers)
+    if not servers and not panel:
+        await reply(interaction, "Choose at least one: `servers` or `panel`.")
+        return
+    s = store.set_schedule(float(hours), interaction.channel_id or 0, interaction.user.id, servers, panel)
     await interaction.response.send_message(
-        f"⏰ Automatic backups are **ON**: every **{hours:g} h** "
-        f"({'panel + all servers' if servers else 'panel only'}).\n"
+        f"⏰ Automatic backups are **ON**: every **{hours:g} h** ({scope_text(servers, panel)}).\n"
         f"Next run: <t:{int(s['next_run'])}:R>. Progress appears in this channel; the link and password are "
         f"sent to {interaction.user.mention} by DM.")
 
@@ -326,7 +386,7 @@ async def schedule_status(interaction: discord.Interaction):
         await reply(interaction, "Automatic backups are **OFF**. Use `/schedule set hours:2` to enable them.")
         return
     await reply(interaction,
-                f"⏰ Every **{s['hours']:g} h** • {'panel + all servers' if s['include_servers'] else 'panel only'}\n"
+                f"⏰ Every **{s['hours']:g} h** • {scope_text(s['include_servers'], s.get('include_panel', True))}\n"
                 f"Next run: <t:{int(s['next_run'])}:R> • Channel: <#{s['channel_id']}> • "
                 f"DM to: <@{s['user_id']}>")
 
@@ -574,8 +634,11 @@ async def help_command(interaction: discord.Interaction):
     )
     embed.add_field(
         name="Backups (admins)",
-        value="`/backup` — panel + Wings config + **every server**, with a live progress bar here and in your DMs\n"
-              "`/backup servers:False` — panel only",
+        value="`/backup` — **every Wings server (one archive per server, named after it)** + panel, "
+              "live progress bar here and in your DMs\n"
+              "`/backup panel:False` — servers only (no panel / database needed)\n"
+              "`/backup servers:False` — panel only\n"
+              "`/servers` — list the servers found on this node",
         inline=False)
     embed.add_field(
         name="Auto backups (admins)",
@@ -596,18 +659,17 @@ async def help_command(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
+@tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    log.exception("command error", exc_info=error)
+    try:
+        await reply(interaction, f"❌ Something went wrong: `{str(error)[:300]}`")
+    except discord.HTTPException:
+        pass
+
+
 @client.event
 async def on_ready():
-    if C.GUILD_ID:
-        guild = discord.Object(id=C.GUILD_ID)
-        tree.copy_global_to(guild=guild)
-        await tree.sync(guild=guild)       # instant
-        tree.clear_commands(guild=None)    # remove old slow global copies (no duplicates)
-        await tree.sync()
-        log.info("Commands synced instantly to guild %s", C.GUILD_ID)
-    else:
-        await tree.sync()                  # global: can take up to ~1 hour to appear
-        log.info("Commands synced globally (set GUILD_ID for instant commands)")
     log.info("Logged in as %s", client.user)
 
 

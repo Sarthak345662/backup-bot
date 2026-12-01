@@ -2,3 +2,4 @@ discord.py>=2.4
 requests
 requests-toolbelt
 python-dotenv
+PyYAML

@@ -1,6 +1,15 @@
 # VPS Backup Bot
 
-Discord bot that backs up your **Pterodactyl panel** (files + database), **Wings config**, extra VPS paths and **every server on the panel** to **Gofile** (one password-protected folder), shows a **live progress bar** (in the channel and in your DMs), runs **scheduled backups**, and can **copy a whole VPS to 1-2 other VPSes**.
+Discord bot that backs up **every server running on your Wings node - one separate archive per server, named after the server** - to **Gofile** (one password-protected folder). It does **not need the panel database**. Optionally it also backs up the **Pterodactyl panel** files, the **Wings config** and extra VPS paths. It shows a **live progress bar** (in the channel and in your DMs), runs **scheduled backups**, and can **copy a whole VPS to 1-2 other VPSes**.
+
+## How the Wings server backup works
+
+1. The bot lists the server folders in the Wings volumes folder (read from `WINGS_VOLUMES_DIR`, or from `system.data` in Wings' `config.yml`).
+2. Server **names** come from Wings' own local API (the node token in `config.yml`). If the API is not reachable, the panel database is used when configured; if neither works the server is named `unnamed-<uuid>`.
+3. Each server is compressed on its own (`server-<name>-<uuid8>-<time>.tar.gz`) and uploaded into the Gofile folder.
+4. A file `00-BACKUP-INDEX.txt` in the same folder lists *server name -> UUID -> archive file -> size -> status*. Every archive also contains a `BACKUP-INFO.txt` with the server name, UUID and restore command.
+
+Running servers are archived live (files that change during the backup are handled safely).
 
 The Gofile link and password are only ever sent by **DM**. The channel only sees a masked progress bar.
 
@@ -19,9 +28,11 @@ To update later: menu → **10) Update from GitHub**.
 
 | Command | Who | What |
 |---|---|---|
-| `/backup` | admins | Panel + Wings + every server, live progress bar |
+| `/backup` | admins | Every Wings server (one archive each) + panel, live progress bar |
+| `/backup panel:False` | admins | Servers only - no panel or database needed |
 | `/backup servers:False` | admins | Panel only |
-| `/schedule set hours:2` | admins | Automatic backup every N hours (0.5 - 168) |
+| `/servers` | admins | Show the servers found on this node (name, state, UUID) |
+| `/schedule set hours:2` | admins | Automatic backup every N hours (0.5 - 168); also takes `servers` / `panel` |
 | `/schedule off` / `/schedule status` | admins | Turn off / show the schedule |
 | `/status` | admins | Uptime, disk, schedule, last backup |
 | `/admin add` / `/admin remove` / `/admin list` | owners (list: admins) | Manage admins |
@@ -67,8 +78,11 @@ systemctl restart vps-backup-bot
 
 Change settings: edit `/opt/vps-backup-bot/.env`, then `systemctl restart vps-backup-bot`.
 
+Useful `.env` keys: `WINGS_CONFIG_DIR`, `WINGS_VOLUMES_DIR` (empty = auto from Wings config), `BACKUP_TMP_DIR` (folder with enough free space for the biggest server), `GOFILE_TOKEN`. The database keys (`DB_PASS` ...) are **optional** - leave `DB_PASS` empty to skip the database.
+
 ## Notes
 
-- Servers whose data lives on another Wings node are skipped ("not on this node"); run the bot on that node too.
+- Only servers that live on the node where the bot runs are backed up - run the bot on every Wings node.
+- With a `GOFILE_TOKEN` each backup gets its own new folder in your account (the password is set on that folder, not on your whole root).
 - Backups contain secrets (panel `.env`, Wings token). Keep the Gofile link/password and the bot token private.
 - Running servers are archived live; stop them first for fully consistent game saves.

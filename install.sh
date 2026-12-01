@@ -21,14 +21,19 @@ if command -v apt-get >/dev/null 2>&1; then
   need=()
   command -v python3 >/dev/null 2>&1 || need+=(python3)
   python3 -c "import venv, ensurepip" >/dev/null 2>&1 || need+=(python3-venv python3-pip)
-  command -v mysqldump >/dev/null 2>&1 || need+=(mariadb-client)
   if [ "${#need[@]}" -gt 0 ]; then
     echo ">> Installing system packages: ${need[*]}"
     apt-get update -y
     DEBIAN_FRONTEND=noninteractive apt-get install -y "${need[@]}"
   fi
+  # database tools are OPTIONAL (only needed if you want the panel database in backups)
+  if ! command -v mysqldump >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-client >/dev/null 2>&1 \
+      || echo "(mariadb-client not installed - fine, server backups do not need it)"
+  fi
+  command -v tar >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y tar
 else
-  echo "!! apt-get not found. Make sure python3, python3-venv and mysqldump are installed."
+  echo "!! apt-get not found. Make sure python3, python3-venv and tar are installed."
 fi
 
 # ---------- helpers ----------
@@ -77,7 +82,10 @@ ask GUILD_ID "Discord server (guild) ID for INSTANT slash commands (right-click 
 
 ask PANEL_DIR "Panel directory" "/var/www/pterodactyl"
 ask WINGS_CONFIG_DIR "Wings config directory" "/etc/pterodactyl"
-ask WINGS_VOLUMES_DIR "Wings server volumes directory" "/var/lib/pterodactyl/volumes"
+# detect the volumes folder from Wings' own config (system.data), else use the usual default
+det_vol="$(awk '/^system:/{s=1;next} /^[^ #]/{s=0} s && /^[[:space:]]+data:/{print $2; exit}' \
+  "$WINGS_CONFIG_DIR/config.yml" 2>/dev/null | tr -d "'\"" || true)"
+ask WINGS_VOLUMES_DIR "Wings server volumes directory" "${det_vol:-/var/lib/pterodactyl/volumes}"
 ask EXTRA_PATHS "Extra VPS paths to back up (comma separated, optional)" "/etc/nginx"
 ask MIGRATE_PATHS "Folders copied by /migrate (comma separated; Enter = built-in defaults: /home,/root,/opt,/srv,/var/www,/etc/pterodactyl,/var/lib/pterodactyl,/etc/nginx,/etc/letsencrypt)" ""
 
@@ -89,10 +97,14 @@ d_user="$(env_get "$PANEL_ENV" DB_USERNAME)"; d_user="${d_user:-pterodactyl}"
 d_pass="$(env_get "$PANEL_ENV" DB_PASSWORD)"
 if [ -f "$PANEL_ENV" ]; then echo; echo "(Detected database settings from $PANEL_ENV)"; fi
 
+echo
+echo "Panel database is OPTIONAL. Server backups do NOT need it (names come from Wings)."
+echo "Leave the password empty to skip the database completely."
 ask DB_HOST "Database host" "$d_host"
 ask DB_NAME "Database name" "$d_name"
 ask DB_USER "Database user" "$d_user"
-ask DB_PASS "Database password" "$d_pass" 1
+ask DB_PASS "Database password (optional)" "$d_pass" 1
+ask BACKUP_TMP_DIR "Temp folder for archives (needs free space for your biggest server; Enter = system /tmp)" ""
 
 # ---------- write .env ----------
 umask 077
@@ -110,6 +122,7 @@ umask 077
   echo "DB_NAME=$(quote "$DB_NAME")"
   echo "DB_USER=$(quote "$DB_USER")"
   echo "DB_PASS=$(quote "$DB_PASS")"
+  echo "BACKUP_TMP_DIR=$(quote "$BACKUP_TMP_DIR")"
 } > .env
 chmod 600 .env
 echo

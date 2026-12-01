@@ -15,7 +15,9 @@ class Store:
         self.data = {"admins": [], "schedule": None, "last_backup": None}
         if self.path.exists():
             try:
-                self.data.update(json.loads(self.path.read_text()))
+                loaded = json.loads(self.path.read_text())
+                if isinstance(loaded, dict):
+                    self.data.update(loaded)
             except (ValueError, OSError):
                 pass
 
@@ -23,10 +25,17 @@ class Store:
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self.path.parent)
-            with os.fdopen(fd, "w") as f:
-                json.dump(self.data, f, indent=2)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, self.path)
+            try:
+                with os.fdopen(fd, "w") as f:
+                    json.dump(self.data, f, indent=2)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
 
     # ---- permissions ----
     def is_owner(self, uid: int) -> bool:
@@ -56,12 +65,14 @@ class Store:
     def schedule(self):
         return self.data.get("schedule")
 
-    def set_schedule(self, hours: float, channel_id: int, user_id: int, include_servers: bool) -> dict:
+    def set_schedule(self, hours: float, channel_id: int, user_id: int, include_servers: bool,
+                     include_panel: bool = True) -> dict:
         self.data["schedule"] = {
             "hours": hours,
             "channel_id": channel_id,
             "user_id": user_id,
             "include_servers": include_servers,
+            "include_panel": include_panel,
             "next_run": time.time() + hours * 3600,
         }
         self.save()
