@@ -20,6 +20,28 @@ need_installed() {
   fi
 }
 
+# Make the install folder identical to GitHub. Local edits to tracked files (for example an old
+# hand-edited install.sh/menu.sh) are saved with `git stash` first, so "git pull" can never fail on them.
+# .env, data/ and venv/ are not tracked, so they are never touched.
+sync_repo() {
+  [ -d "$APP_DIR/.git" ] || return 1
+  git -C "$APP_DIR" fetch --quiet origin || { echo "   (cannot reach GitHub)"; return 1; }
+  local target=""
+  if git -C "$APP_DIR" rev-parse --verify -q '@{u}' >/dev/null 2>&1; then
+    target='@{u}'
+  else
+    for b in origin/main origin/master; do
+      if git -C "$APP_DIR" rev-parse --verify -q "$b" >/dev/null 2>&1; then target="$b"; break; fi
+    done
+  fi
+  [ -n "$target" ] || { echo "   (no GitHub branch found)"; return 1; }
+  if [ -n "$(git -C "$APP_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    git -C "$APP_DIR" stash push -q -m "auto-saved before update $(date +%F-%H%M)" >/dev/null 2>&1 \
+      && echo "   (your local edits were saved with 'git stash')"
+  fi
+  git -C "$APP_DIR" reset -q --hard "$target" || { echo "   (could not update the files)"; return 1; }
+}
+
 install_bot() {
   if [ ! -f "$APP_DIR/install.sh" ]; then
     if ! command -v git >/dev/null 2>&1; then
@@ -32,7 +54,7 @@ install_bot() {
     git clone "$REPO_URL" "$APP_DIR" || { echo "Clone failed. Check the repo URL / access."; return 1; }
   elif [ -d "$APP_DIR/.git" ]; then
     echo ">> Getting the latest files from GitHub..."
-    git -C "$APP_DIR" pull --ff-only >/dev/null 2>&1 || echo "   (could not update from GitHub - using the files already here)"
+    sync_repo || echo "   (could not update from GitHub - using the files already here)"
   fi
   if [ ! -f "$APP_DIR/install.sh" ]; then
     echo "install.sh not found in $APP_DIR. Make sure all files are uploaded to the repo."
@@ -102,11 +124,16 @@ update_bot() {
     echo "Not a git install, cannot update automatically."
     return
   fi
+  echo ">> Getting the latest files from GitHub..."
+  sync_repo || { echo "Update failed (see above)."; return; }
   cd "$APP_DIR" || return
-  git pull --ff-only || { echo "git pull failed."; return; }
-  ./venv/bin/pip install -r requirements.txt
   chmod +x menu.sh install.sh 2>/dev/null
-  systemctl restart "$SERVICE" && echo "Updated and restarted."
+  echo ">> Updating Python packages..."
+  ./venv/bin/pip install -q -r requirements.txt
+  if ! command -v pigz >/dev/null 2>&1; then   # optional: multi-core compression = faster backups
+    DEBIAN_FRONTEND=noninteractive apt-get install -y pigz >/dev/null 2>&1 && echo ">> Installed pigz (faster backups)."
+  fi
+  systemctl restart "$SERVICE" && echo "Updated and restarted. Close this menu and open it again with:  backup-bot"
 }
 
 uninstall_bot() {
