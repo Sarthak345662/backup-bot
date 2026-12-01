@@ -14,7 +14,9 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -29,11 +31,12 @@ INDEX_NAME = "00-BACKUP-INDEX.txt"
 # ---------- live progress state (written by the worker thread, read by Discord) ----------
 class Progress:
     def __init__(self):
-        self.steps: list[dict] = []   # {"name", "status": pending|active|done|failed|skipped, "note"}
-        self.fraction = 0.0           # progress inside the active step (0..1)
+        self.steps: list[dict] = []   # {"name","status": pending|active|done|failed|skipped,"note",
+                                      #  "fraction" 0..1, "phase": compress|upload, "sent": bytes}
         self.stage = "Starting..."
         self.started = time.time()
-        self.uploaded = 0             # bytes uploaded so far
+        self.first_upload: float | None = None   # when the first byte went out (for speed/ETA)
+        self.uploaded = 0             # bytes of finished uploads
         self.complete = False         # backup finished successfully
         self.done = False             # worker finished (success or not)
 
@@ -42,8 +45,28 @@ class Progress:
             return 1.0
         if not self.steps:
             return 0.0
-        finished = sum(1 for s in self.steps if s["status"] in ("done", "failed", "skipped"))
-        return min(1.0, (finished + self.fraction) / len(self.steps))
+        total = 0.0
+        for s in self.steps:
+            if s["status"] in ("done", "failed", "skipped"):
+                total += 1.0
+            elif s["status"] == "active":
+                total += min(0.99, s.get("fraction", 0.0))
+        return min(1.0, total / len(self.steps))
+
+    def live_uploaded(self) -> int:
+        return self.uploaded + sum(s.get("sent", 0) for s in self.steps if s["status"] == "active")
+
+    def speed(self) -> float:
+        """Average upload speed in bytes/second (0 until something was uploaded)."""
+        if not self.first_upload:
+            return 0.0
+        return self.live_uploaded() / max(1.0, time.time() - self.first_upload)
+
+    def eta(self) -> int | None:
+        p = self.percent()
+        if p < 0.03 or p >= 1.0:
+            return None
+        return int((time.time() - self.started) * (1 - p) / p)
 
 
 def human(n: float) -> str:
@@ -92,7 +115,12 @@ def make_tar(dest: Path, items: list[tuple[str, str]], extra_files: list[tuple[P
     """
     if not shutil.which("tar"):
         raise RuntimeError("`tar` is not installed on this VPS")
-    compressor = "pigz -1" if shutil.which("pigz") else "gzip -1"
+    level = min(9, max(1, C.BACKUP_LEVEL))
+    if shutil.which("pigz"):   # parallel gzip: uses several CPU cores
+        threads = max(1, (os.cpu_count() or 2) // max(1, C.BACKUP_PARALLEL))
+        compressor = f"pigz -{level} -p {threads}"
+    else:
+        compressor = f"gzip -{level}"
     cmd = ["tar", "--use-compress-program", compressor, "-cf", str(dest),
            "--numeric-owner", "--ignore-failed-read",
            "--warning=no-file-changed", "--warning=no-file-removed"]
@@ -109,7 +137,7 @@ def make_tar(dest: Path, items: list[tuple[str, str]], extra_files: list[tuple[P
     with tempfile.TemporaryFile() as errf:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errf)
         while proc.poll() is None:
-            time.sleep(1)
+            time.sleep(0.5)
             if on_size:
                 try:
                     on_size(dest.stat().st_size)
@@ -278,6 +306,8 @@ def _index_text(stamp: str, rows: list[dict], notes: list[str]) -> str:
 
 # ---------- the backup job ----------
 def run_backup(include_servers: bool, prog: Progress, include_panel: bool = True) -> dict:
+    """Back up the panel and/or every Wings server. Several archives are compressed and uploaded
+    at the same time (BACKUP_PARALLEL), so the whole job is much faster than doing them one by one."""
     if not include_servers and not include_panel:
         raise ValueError("Nothing selected: enable servers and/or panel.")
     if C.BACKUP_TMP_DIR:
@@ -298,14 +328,17 @@ def run_backup(include_servers: bool, prog: Progress, include_panel: bool = True
 
         prog.steps = []
         if include_panel:
-            prog.steps.append({"name": "Panel + Wings config", "status": "pending", "kind": "panel"})
+            prog.steps.append({"name": "Panel + Wings config", "status": "pending", "kind": "panel",
+                               "fraction": 0.0, "sent": 0})
         for srv in servers:
-            prog.steps.append({"name": srv["name"], "status": "pending", "kind": "server", "srv": srv})
+            prog.steps.append({"name": srv["name"], "status": "pending", "kind": "server", "srv": srv,
+                               "fraction": 0.0, "sent": 0})
         if not prog.steps:
             raise RuntimeError("Nothing to back up. " + "; ".join(notes))
 
         # ---- Gofile folder ----
         gf = {"folder": None, "token": C.GOFILE_TOKEN or None, "link": None}
+        gf_lock = threading.Lock()
         if C.GOFILE_TOKEN:
             prog.stage = "Creating the Gofile folder..."
             try:
@@ -314,77 +347,87 @@ def run_backup(include_servers: bool, prog: Progress, include_panel: bool = True
                 notes.append(f"Could not create a folder with your Gofile token ({str(e)[:80]}) - used a guest upload")
                 gf["token"] = None
 
-        def upload(path: Path, on_fraction=None) -> dict:
+        def upload(path: Path, step: dict | None = None) -> dict:
+            size = path.stat().st_size
+
+            def on_fraction(f: float) -> None:
+                if prog.first_upload is None:
+                    prog.first_upload = time.time()
+                if step is not None:
+                    step["fraction"] = 0.3 + 0.7 * f
+                    step["sent"] = int(size * f)
+
+            if gf["folder"] is None:
+                # a guest upload creates the folder, so the FIRST upload must finish before the others start
+                with gf_lock:
+                    if gf["folder"] is None:
+                        data = upload_file(path, None, gf["token"], on_fraction)
+                        gf["folder"] = data["parentFolder"]
+                        gf["token"] = data.get("guestToken") or gf["token"]
+                        gf["link"] = data["downloadPage"]
+                        return data
             data = upload_file(path, gf["folder"], gf["token"], on_fraction)
-            if not gf["folder"]:     # the first guest upload creates the folder
-                gf["folder"] = data["parentFolder"]
-                gf["token"] = data.get("guestToken") or gf["token"]
-                gf["link"] = data["downloadPage"]
-            if "downloadPage" in data and not gf["link"]:
+            if not gf["link"] and data.get("downloadPage"):
                 gf["link"] = data["downloadPage"]
             return data
 
-        # ---- panel files + (optional) database + wings config + extra paths ----
-        if include_panel:
-            step = prog.steps[0]
-            step["status"], prog.fraction = "active", 0.0
+        rows: list[dict] = [
+            {"name": s["name"], "uuid": s["uuid"], "state": s["state"], "status": "FAILED"} for s in servers
+        ]
+
+        # ---- task: panel files + (optional) database + wings config + extra paths ----
+        def panel_task(step: dict) -> None:
+            step["status"], step["phase"] = "active", "compress"
+            pdir = workdir / "panel"
+            pdir.mkdir(exist_ok=True)
             try:
-                db_dump = workdir / "panel-database.sql"
+                db_dump = pdir / "panel-database.sql"
                 extra_files = []
                 if C.DB_ENABLED:
-                    prog.stage = "Dumping the panel database..."
+                    step["phase"] = "database"
                     try:
                         dump_database(db_dump)
-                        extra_files.append((workdir, db_dump.name))
+                        extra_files.append((pdir, db_dump.name))
                     except Exception as e:
                         db_dump.unlink(missing_ok=True)
                         detail = getattr(e, "stderr", b"") or b""
                         notes.append("Panel database skipped (dump failed: "
                                      f"{(detail.decode(errors='replace') or str(e))[:100].strip()})")
-                prog.fraction = 0.1
-
-                items = [(C.PANEL_DIR, "panel"), (C.WINGS_CONFIG_DIR, "wings-config"),
-                         *[(p, f"extra/{Path(p).name}") for p in C.EXTRA_PATHS]]
-                items = [(p, a) for p, a in items if os.path.exists(p)]
-                missing = [a for p, a in [(C.PANEL_DIR, "panel"), (C.WINGS_CONFIG_DIR, "wings-config")]
-                           if not os.path.exists(p)]
+                step["fraction"], step["phase"] = 0.05, "compress"
+                wanted = [(C.PANEL_DIR, "panel"), (C.WINGS_CONFIG_DIR, "wings-config"),
+                          *[(p, f"extra/{Path(p).name}") for p in C.EXTRA_PATHS]]
+                items = [(p, a) for p, a in wanted if os.path.exists(p)]
+                missing = [a for p, a in wanted[:2] if not os.path.exists(p)]
                 if missing:
                     notes.append("Not found, skipped: " + ", ".join(missing))
                 if not items and not extra_files:
                     step["status"], step["note"] = "skipped", "no panel files found"
-                else:
-                    prog.stage = "Compressing panel files and Wings config..."
-                    panel_tar = workdir / f"panel-{stamp}.tar.gz"
-                    make_tar(panel_tar, items, extra_files,
-                             on_size=lambda n: setattr(prog, "fraction", 0.1 + 0.2 * n / (n + 256 * 2**20)))
-                    prog.fraction = 0.3
-                    size = panel_tar.stat().st_size
-                    prog.stage = f"Uploading panel backup to Gofile ({human(size)})..."
-                    upload(panel_tar, lambda f: setattr(prog, "fraction", 0.3 + 0.7 * f))
-                    prog.uploaded += size
-                    step["status"] = "done"
+                    return
+                panel_tar = workdir / f"panel-{stamp}.tar.gz"
+                make_tar(panel_tar, items, extra_files,
+                         on_size=lambda n: step.__setitem__("fraction", 0.05 + 0.25 * n / (n + 256 * 2**20)))
+                step["fraction"], step["phase"] = 0.3, "upload"
+                size = panel_tar.stat().st_size
+                upload(panel_tar, step)
+                prog.uploaded += size
+                step["sent"], step["fraction"], step["status"] = 0, 1.0, "done"
             except Exception as e:
                 step["status"], step["note"] = "failed", str(e)[:150]
             finally:
-                (workdir / "panel-database.sql").unlink(missing_ok=True)
+                shutil.rmtree(pdir, ignore_errors=True)
                 for f in workdir.glob("panel-*.tar.gz"):
                     f.unlink(missing_ok=True)
-                prog.fraction = 0.0
 
-        # ---- one archive per server (compress -> upload -> delete) ----
-        rows: list[dict] = []
-        for step in [s for s in prog.steps if s["kind"] == "server"]:
+        # ---- task: one server (compress -> upload -> delete) ----
+        def server_task(step: dict, row: dict) -> None:
             srv = step["srv"]
             name = srv["name"]
-            row = {"name": name, "uuid": srv["uuid"], "state": srv["state"], "status": "FAILED"}
-            rows.append(row)
             vol = Path(srv["path"])
             if not vol.exists():
                 step["status"], step["note"] = "skipped", "folder missing"
                 row.update(status="SKIPPED", note="folder missing")
-                continue
-
-            step["status"], prog.fraction = "active", 0.0
+                return
+            step["status"], step["phase"] = "active", "compress"
             short = srv["uuid"][:8]
             base = f"server-{safe_name(name)}-{short}" if srv.get("named", True) else f"server-{name}"
             archive = workdir / f"{base}-{stamp}.tar.gz"
@@ -393,19 +436,14 @@ def run_backup(include_servers: bool, prog: Progress, include_panel: bool = True
             try:
                 info_dir.mkdir(exist_ok=True)
                 info.write_text(_info_text(srv, pretty_stamp, archive.name))
-                prog.stage = f"Compressing server: {name}..."
                 warn = make_tar(
                     archive, [(str(vol), safe_name(name))], [(info_dir, info.name)],
-                    on_size=lambda n, nm=name: (
-                        setattr(prog, "fraction", 0.3 * n / (n + 256 * 2**20)),
-                        setattr(prog, "stage", f"Compressing server: {nm} ({human(n)} so far)..."),
-                    ))
-                prog.fraction = 0.3
+                    on_size=lambda n: step.__setitem__("fraction", 0.3 * n / (n + 256 * 2**20)))
                 size = archive.stat().st_size
-                prog.stage = f"Uploading server: {name} ({human(size)})..."
-                upload(archive, lambda f: setattr(prog, "fraction", 0.3 + 0.7 * f))
+                step["fraction"], step["phase"] = 0.3, "upload"
+                upload(archive, step)
                 prog.uploaded += size
-                step["status"] = "done"
+                step["sent"], step["fraction"], step["status"] = 0, 1.0, "done"
                 row.update(status="OK", archive=archive.name, size=size)
                 if warn:
                     row["note"] = "some files changed while the server was running"
@@ -415,7 +453,26 @@ def run_backup(include_servers: bool, prog: Progress, include_panel: bool = True
             finally:
                 archive.unlink(missing_ok=True)
                 shutil.rmtree(info_dir, ignore_errors=True)
-                prog.fraction = 0.0
+
+        # ---- run them in parallel ----
+        workers = max(1, C.BACKUP_PARALLEL)
+        prog.stage = (f"Backing up {len(prog.steps)} item(s), {min(workers, len(prog.steps))} at a time..."
+                      if len(prog.steps) > 1 else "Backing up...")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = []
+            server_steps = [s for s in prog.steps if s["kind"] == "server"]
+            if include_panel:
+                futures.append(pool.submit(panel_task, prog.steps[0]))
+            for step, row in zip(server_steps, rows):
+                futures.append(pool.submit(server_task, step, row))
+            for fut in futures:
+                try:
+                    fut.result()
+                except Exception as e:     # a task must never take the whole backup down
+                    notes.append(f"Internal error: {str(e)[:100]}")
+        for s in prog.steps:               # anything left half-done counts as failed
+            if s["status"] in ("pending", "active"):
+                s["status"], s["note"] = "failed", s.get("note") or "did not finish"
 
         if not gf["folder"]:
             raise RuntimeError("Nothing could be uploaded. " +
@@ -441,6 +498,6 @@ def run_backup(include_servers: bool, prog: Progress, include_panel: bool = True
             password = None
         prog.complete = True
         prog.stage = "All done!"
-        return {"link": gf["link"], "password": password, "notes": notes}
+        return {"link": gf["link"], "password": password, "notes": notes, "rows": rows}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)  # never leave backups on disk

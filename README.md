@@ -11,6 +11,20 @@ Discord bot that backs up **every server running on your Wings node - one separa
 
 Running servers are archived live (files that change during the backup are handled safely).
 
+## Speed
+
+- Several archives are compressed **and** uploaded at the same time (`BACKUP_PARALLEL`, default 3).
+- Compression uses **pigz** (all CPU cores) when installed - the installer adds it - else `gzip -1`.
+- `BACKUP_LEVEL` (1 = fastest, default) and `BACKUP_TMP_DIR` (folder with free space) can be changed in `.env`.
+
+## Who gets the backup details
+
+An **admin** can run `/backup` (owners add admins with `/admin add`). The link + password are sent by DM to the person who started it **and to every owner**. Live progress goes to the channel (names hidden) and to the starter's DM.
+
+## Look & feel
+
+Animated progress cards (spinner, moving light in the bar, speed, ETA, per-server mini bars) for backups and migrations, animated loading cards for `/status` and `/servers`, and an interactive `/help` with a topic menu. The bot always shows as **Do Not Disturb** (its text changes to e.g. `backup 42%` while working).
+
 The Gofile link and password are only ever sent by **DM**. The channel only sees a masked progress bar.
 
 ## Install (one command, opens a menu)
@@ -79,6 +93,10 @@ systemctl restart vps-backup-bot
 Change settings: edit `/opt/vps-backup-bot/.env`, then `systemctl restart vps-backup-bot`.
 
 Useful `.env` keys: `WINGS_CONFIG_DIR`, `WINGS_VOLUMES_DIR` (empty = auto from Wings config), `BACKUP_TMP_DIR` (folder with enough free space for the biggest server), `GOFILE_TOKEN`. The database keys (`DB_PASS` ...) are **optional** - leave `DB_PASS` empty to skip the database.
+
+## Troubleshooting
+
+- **Installer stops at `apt-get update` with "changed its 'Label' value" (e.g. the ondrej PHP PPA):** run `apt-get update --allow-releaseinfo-change` once, then choose *Install* again. The installer now does this automatically and continues even if a third-party repository is broken.
 
 ## Notes
 

@@ -24,17 +24,26 @@ install_bot() {
   if [ ! -f "$APP_DIR/install.sh" ]; then
     if ! command -v git >/dev/null 2>&1; then
       echo ">> Installing git..."
-      apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y git
+      apt-get update -y --allow-releaseinfo-change >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y git || { echo "Could not install git."; return 1; }
     fi
     echo ">> Downloading bot from $REPO_URL ..."
     rm -rf "$APP_DIR"
-    git clone "$REPO_URL" "$APP_DIR" || { echo "Clone failed. Check the repo URL / access."; return; }
+    git clone "$REPO_URL" "$APP_DIR" || { echo "Clone failed. Check the repo URL / access."; return 1; }
+  elif [ -d "$APP_DIR/.git" ]; then
+    echo ">> Getting the latest files from GitHub..."
+    git -C "$APP_DIR" pull --ff-only >/dev/null 2>&1 || echo "   (could not update from GitHub - using the files already here)"
   fi
   if [ ! -f "$APP_DIR/install.sh" ]; then
     echo "install.sh not found in $APP_DIR. Make sure all files are uploaded to the repo."
-    return
+    return 1
   fi
-  bash "$APP_DIR/install.sh"
+  if ! bash "$APP_DIR/install.sh"; then
+    echo
+    echo "!! The installer stopped because of an error (see above). Nothing was installed."
+    echo "   Fix the problem and choose option 1 again."
+    return 1
+  fi
   if [ -f "$APP_DIR/menu.sh" ]; then
     chmod +x "$APP_DIR/menu.sh"
     ln -sf "$APP_DIR/menu.sh" /usr/local/bin/backup-bot
@@ -65,7 +74,7 @@ start_bot() { need_installed || return; systemctl start "$SERVICE" && echo "Star
 reconfigure() {
   need_installed || return
   echo "This will ask all questions again and rewrite .env."
-  bash "$APP_DIR/install.sh"
+  bash "$APP_DIR/install.sh" || echo "!! The installer stopped because of an error (see above)."
 }
 
 set_guild() {

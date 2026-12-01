@@ -17,23 +17,42 @@ echo "Install folder: $APP_DIR"
 echo
 
 # ---------- system packages ----------
+apt_update() {
+  # third-party repos (e.g. the ondrej PHP PPA) sometimes change their Label/Version -> apt refuses to
+  # update until that is accepted. Accept it, and never let a broken repo stop the installer.
+  apt-get update -y --allow-releaseinfo-change || apt-get update -y || \
+    echo "!! apt-get update reported errors (a third-party repository?) - continuing with the package lists we have."
+}
+
 if command -v apt-get >/dev/null 2>&1; then
   need=()
   command -v python3 >/dev/null 2>&1 || need+=(python3)
   python3 -c "import venv, ensurepip" >/dev/null 2>&1 || need+=(python3-venv python3-pip)
+  command -v tar >/dev/null 2>&1 || need+=(tar)
   if [ "${#need[@]}" -gt 0 ]; then
     echo ">> Installing system packages: ${need[*]}"
-    apt-get update -y
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "${need[@]}"
+    apt_update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${need[@]}" || {
+      echo
+      echo "!! Could not install: ${need[*]}"
+      echo "   Fix apt first (try:  apt-get update --allow-releaseinfo-change ), then run the installer again."
+      exit 1
+    }
   fi
-  # database tools are OPTIONAL (only needed if you want the panel database in backups)
-  if ! command -v mysqldump >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-client >/dev/null 2>&1 \
-      || echo "(mariadb-client not installed - fine, server backups do not need it)"
+  # optional extras (best effort, never fatal):
+  #   pigz = multi-core compression (much faster backups), mariadb-client = only for the optional panel database
+  extras=()
+  command -v pigz >/dev/null 2>&1 || extras+=(pigz)
+  command -v mysqldump >/dev/null 2>&1 || extras+=(mariadb-client)
+  if [ "${#extras[@]}" -gt 0 ]; then
+    echo ">> Installing optional packages: ${extras[*]}"
+    for pkg in "${extras[@]}"; do
+      DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" >/dev/null 2>&1 \
+        || echo "   ($pkg not installed - fine, the bot works without it)"
+    done
   fi
-  command -v tar >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y tar
 else
-  echo "!! apt-get not found. Make sure python3, python3-venv and tar are installed."
+  echo "!! apt-get not found. Make sure python3, python3-venv and tar are installed (pigz is optional but faster)."
 fi
 
 # ---------- helpers ----------
@@ -104,6 +123,7 @@ ask DB_HOST "Database host" "$d_host"
 ask DB_NAME "Database name" "$d_name"
 ask DB_USER "Database user" "$d_user"
 ask DB_PASS "Database password (optional)" "$d_pass" 1
+ask BACKUP_PARALLEL "How many archives to compress+upload at the same time (1-8; more = faster but more CPU/disk)" "3"
 ask BACKUP_TMP_DIR "Temp folder for archives (needs free space for your biggest server; Enter = system /tmp)" ""
 
 # ---------- write .env ----------
@@ -123,6 +143,8 @@ umask 077
   echo "DB_USER=$(quote "$DB_USER")"
   echo "DB_PASS=$(quote "$DB_PASS")"
   echo "BACKUP_TMP_DIR=$(quote "$BACKUP_TMP_DIR")"
+  echo "BACKUP_PARALLEL=$(quote "$BACKUP_PARALLEL")"
+  echo "BACKUP_LEVEL='1'"
 } > .env
 chmod 600 .env
 echo

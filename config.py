@@ -33,6 +33,12 @@ DB_ENABLED = (_db_flag in ("1", "true", "yes", "on")) if _db_flag else bool(DB_P
 # where temporary archives are written before upload (needs room for the biggest server)
 BACKUP_TMP_DIR = os.getenv("BACKUP_TMP_DIR", "").strip() or None
 
+# speed: how many archives are compressed + uploaded at the same time, and gzip level (1 = fastest)
+BACKUP_PARALLEL = max(1, min(8, int(os.getenv("BACKUP_PARALLEL", "3") or 3))) \
+    if os.getenv("BACKUP_PARALLEL", "3").strip().isdigit() else 3
+BACKUP_LEVEL = max(1, min(9, int(os.getenv("BACKUP_LEVEL", "1") or 1))) \
+    if os.getenv("BACKUP_LEVEL", "1").strip().isdigit() else 1
+
 # folders copied by /migrate (comma separated); empty = built-in defaults
 MIGRATE_PATHS = [p.strip() for p in os.getenv("MIGRATE_PATHS", "").split(",") if p.strip()]
 

@@ -8,7 +8,7 @@ from discord import app_commands
 
 import config as C
 import wings
-from backup import Progress, bar, human, run_backup
+from backup import Progress, human, run_backup
 from migrate import MigrationSession, parse_paths, DEFAULT_PATHS
 from store import Store
 
@@ -17,6 +17,20 @@ log = logging.getLogger("backup-bot")
 
 store = Store(C.DATA_DIR / "state.json", C.OWNER_IDS)
 START_TIME = time.time()
+
+IDLE_TEXT = "your servers • /help"
+
+
+def activity(text: str = IDLE_TEXT) -> discord.Activity:
+    return discord.Activity(type=discord.ActivityType.watching, name=text)
+
+
+async def set_presence(text: str = IDLE_TEXT) -> None:
+    """The bot is always on 'Do Not Disturb'; only the text changes (e.g. 'backup 42%')."""
+    try:
+        await client.change_presence(status=discord.Status.dnd, activity=activity(text))
+    except Exception:
+        log.debug("could not change presence", exc_info=True)
 
 
 class Bot(discord.Client):
@@ -36,7 +50,8 @@ class Bot(discord.Client):
 
 
 intents = discord.Intents.default()
-client = Bot(intents=intents)
+# status=dnd -> the bot shows the red "Do Not Disturb" dot
+client = Bot(intents=intents, status=discord.Status.dnd, activity=activity())
 tree = app_commands.CommandTree(client)
 
 _running = False                       # a backup is in progress
@@ -50,6 +65,70 @@ def spawn(coro) -> None:
     task.add_done_callback(_tasks.discard)
 
 
+# ---------- animation helpers ----------
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+PULSE = [0x5865F2, 0x6A5BF5, 0x8B5CF6, 0x6A5BF5]
+PHASE = {"compress": ("🗜️", "Compressing"), "upload": ("📤", "Uploading"), "database": ("🗄️", "Dumping database")}
+
+
+def spin(t: int) -> str:
+    return SPIN[t % len(SPIN)]
+
+
+def pulse(t: int) -> discord.Color:
+    return discord.Color(PULSE[t % len(PULSE)])
+
+
+def anim_bar(p: float, tick: int = 0, width: int = 20, live: bool = True) -> str:
+    """Progress bar with a blinking head and a light sweeping through the filled part."""
+    p = max(0.0, min(1.0, p))
+    filled = int(round(p * width))
+    cells = ["█"] * filled + ["░"] * (width - filled)
+    if live and 0 < filled:
+        cells[(tick * 2) % filled] = "▓"
+        if filled < width and tick % 2:
+            cells[filled] = "▒"
+    return "".join(cells)
+
+
+def scan_bar(tick: int, width: int = 20, size: int = 4) -> str:
+    """Knight-rider style bar for jobs without a known percentage."""
+    span = width - size
+    pos = tick % (span * 2) if span > 0 else 0
+    pos = pos if pos <= span else span * 2 - pos
+    return "░" * pos + "█" * size + "░" * (width - size - pos)
+
+
+def fmt_dur(sec: float) -> str:
+    sec = int(sec)
+    if sec >= 3600:
+        return f"{sec // 3600}h {(sec % 3600) // 60:02d}m"
+    if sec >= 60:
+        return f"{sec // 60}m {sec % 60:02d}s"
+    return f"{sec}s"
+
+
+def loading_embed(label: str, tick: int) -> discord.Embed:
+    return discord.Embed(title=f"{spin(tick)} {label}", description=f"`[{scan_bar(tick)}]`", color=pulse(tick))
+
+
+async def run_with_spinner(interaction: discord.Interaction, label: str, fn, *args):
+    """Show an animated loading card while a blocking function runs in a thread."""
+    await interaction.response.send_message(embed=loading_embed(label, 0), ephemeral=True)
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    tick = 0
+    while not task.done():
+        await asyncio.sleep(1.0)
+        tick += 1
+        if task.done():
+            break
+        try:
+            await interaction.edit_original_response(embed=loading_embed(label, tick))
+        except discord.HTTPException:
+            pass
+    return await task
+
+
 # ---------- permissions ----------
 async def reply(interaction: discord.Interaction, text: str, **kw):
     if interaction.response.is_done():
@@ -58,44 +137,69 @@ async def reply(interaction: discord.Interaction, text: str, **kw):
         await interaction.response.send_message(text, ephemeral=kw.pop("ephemeral", True), **kw)
 
 
+async def reply_embed(interaction: discord.Interaction, embed: discord.Embed, ephemeral: bool = True, **kw):
+    if interaction.response.is_done():
+        await interaction.followup.send(embed=embed, ephemeral=ephemeral, **kw)
+    else:
+        await interaction.response.send_message(embed=embed, ephemeral=ephemeral, **kw)
+
+
+def note_embed(title: str, text: str, color: discord.Color | None = None) -> discord.Embed:
+    return discord.Embed(title=title, description=text, color=color or discord.Color.blurple())
+
+
 async def require_admin(interaction: discord.Interaction) -> bool:
     if store.is_admin(interaction.user.id):
         return True
-    await reply(interaction, "⛔ You are not allowed to use this command.")
+    await reply_embed(interaction, note_embed(
+        "⛔ Not allowed", "Only **admins** can use this command.\nAsk an owner to run `/admin add`.",
+        discord.Color.red()))
     return False
 
 
 async def require_owner(interaction: discord.Interaction) -> bool:
     if store.is_owner(interaction.user.id):
         return True
-    await reply(interaction, "⛔ Only the bot owner can use this command.")
+    await reply_embed(interaction, note_embed(
+        "⛔ Owner only", "Only the bot **owner** can use this command.", discord.Color.red()))
     return False
+
+
+def access_level(uid: int) -> str:
+    return "owner" if store.is_owner(uid) else ("admin" if store.is_admin(uid) else "member")
 
 
 # ---------- embeds ----------
 STATUS_EMOJI = {"pending": "⏳", "active": "🔄", "done": "✅", "failed": "❌", "skipped": "⚠️"}
 
 
-def progress_embed(p: Progress, title: str = "📦 Backup in progress",
-                   color: discord.Color | None = None, public: bool = False) -> discord.Embed:
-    """public=True hides server names and error details (safe to post in a channel)."""
+def progress_embed(p: Progress, title: str = "📦 Backup in progress", color: discord.Color | None = None,
+                   public: bool = False, tick: int = 0, state: str = "run") -> discord.Embed:
+    """Animated progress card. public=True hides server names and error details (safe for a channel).
+    state: run (animated) | ok | fail (frozen)."""
+    live = state == "run"
     pct = p.percent()
-    stage = p.stage
-    if public and ("server:" in stage):
-        stage = stage.split("server:")[0] + "a server..."
-    embed = discord.Embed(
-        title=title,
-        description=f"`[{bar(pct)}]` **{pct * 100:.0f}%**\n{stage}",
-        color=color or discord.Color.blurple(),
-    )
+    head = f"{spin(tick)} " if live else ""
+    desc = f"{head}**{p.stage}**\n`[{anim_bar(pct, tick, 20, live)}]` **{pct * 100:.0f}%**"
+    stats = []
+    if p.speed():
+        stats.append(f"⚡ {human(p.speed())}/s")
+    eta = p.eta()
+    if live and eta is not None:
+        stats.append(f"⏱️ ~{fmt_dur(eta)} left")
+    if stats:
+        desc += "\n" + "  •  ".join(stats)
+    embed = discord.Embed(title=title, description=desc,
+                          color=color or (pulse(tick) if live else discord.Color.blurple()))
 
     def label(i: int, s: dict) -> str:
-        return s["name"][:60] if (not public or i == 0) else f"Server {i}"
+        return s["name"][:50] if (not public or s.get("kind") == "panel") else f"Server {i}"
 
-    done = [(i, s) for i, s in enumerate(p.steps) if s["status"] == "done"]
-    problems = [(i, s) for i, s in enumerate(p.steps) if s["status"] in ("failed", "skipped")]
-    active = [(i, s) for i, s in enumerate(p.steps) if s["status"] == "active"]
-    pending = [(i, s) for i, s in enumerate(p.steps) if s["status"] == "pending"]
+    idx = list(enumerate(p.steps))
+    done = [(i, s) for i, s in idx if s["status"] == "done"]
+    problems = [(i, s) for i, s in idx if s["status"] in ("failed", "skipped")]
+    active = [(i, s) for i, s in idx if s["status"] == "active"]
+    pending = [(i, s) for i, s in idx if s["status"] == "pending"]
 
     lines = []
     if done:
@@ -105,31 +209,35 @@ def progress_embed(p: Progress, title: str = "📦 Backup in progress",
         lines.append(f"{STATUS_EMOJI[s['status']]} {label(i, s)}{note}")
     if len(problems) > 5:
         lines.append(f"…and {len(problems) - 5} more skipped/failed")
-    for i, s in active:
-        lines.append(f"🔄 {label(i, s)}")
-    for i, s in pending[:4]:
+    for i, s in active[:6]:
+        icon, word = PHASE.get(s.get("phase", "compress"), ("🔄", "Working"))
+        f = s.get("fraction", 0.0)
+        lines.append(f"{icon} {label(i, s)}  `{anim_bar(f, tick, 8, live)}` {f * 100:.0f}%")
+    if len(active) > 6:
+        lines.append(f"🔄 …and {len(active) - 6} more running")
+    for i, s in pending[:3]:
         lines.append(f"⏳ {label(i, s)}")
-    if len(pending) > 4:
-        lines.append(f"⏳ …and {len(pending) - 4} more waiting")
+    if len(pending) > 3:
+        lines.append(f"⏳ …and {len(pending) - 3} more waiting")
 
     finished = len(done) + len(problems)
     embed.add_field(name=f"Steps ({finished}/{len(p.steps)})",
                     value="\n".join(lines)[:1024] or "—", inline=False)
     elapsed = int(time.time() - p.started)
-    embed.set_footer(text=f"Elapsed {elapsed // 60:02d}:{elapsed % 60:02d}  •  Uploaded {human(p.uploaded)}")
+    embed.set_footer(text=f"⏱️ {elapsed // 60:02d}:{elapsed % 60:02d}  •  📤 {human(p.live_uploaded())} uploaded")
     return embed
 
 
-def dest_line(s: MigrationSession, d, public: bool) -> str:
+def dest_line(s: MigrationSession, d, public: bool, tick: int = 0, live: bool = True) -> str:
     if d.state == "waiting":
-        return "⏳ Waiting for the command to be run on this VPS"
+        return f"{spin(tick) if live else '⏳'} Waiting for the command to be run on this VPS"
     if d.state == "downloading":
         if s.total:
             pr = min(d.raw / s.total, 0.99)
-            return f"🔄 `[{bar(pr)}]` **{pr * 100:.0f}%**\n{human(d.raw)} / {human(s.total)}"
+            return f"🔄 `[{anim_bar(pr, tick, 20, live)}]` **{pr * 100:.0f}%**\n{human(d.raw)} / {human(s.total)}"
         return f"🔄 Transferring… {human(d.raw)}"
     if d.state == "sent":
-        return "📦 Transfer finished — waiting for the VPS to confirm"
+        return f"{spin(tick) if live else '📦'} Transfer finished — waiting for the VPS to confirm"
     if d.state == "done":
         return "✅ Restored successfully"
     err = "" if public else f": {d.error[:100]}"
@@ -137,14 +245,17 @@ def dest_line(s: MigrationSession, d, public: bool) -> str:
 
 
 def migration_embed(s: MigrationSession, title: str = "🚚 VPS migration",
-                    color: discord.Color | None = None, public: bool = False) -> discord.Embed:
-    embed = discord.Embed(title=title, description=s.stage, color=color or discord.Color.orange())
+                    color: discord.Color | None = None, public: bool = False,
+                    tick: int = 0, live: bool = True) -> discord.Embed:
+    head = f"{spin(tick)} " if live else ""
+    embed = discord.Embed(title=title, description=f"{head}{s.stage}",
+                          color=color or (pulse(tick) if live else discord.Color.orange()))
     if s.total:
         embed.add_field(name="Data to copy", value=f"{human(s.total)} (before compression)", inline=False)
     for d in s.dests:
-        embed.add_field(name=f"Destination {d.idx}", value=dest_line(s, d, public)[:1024], inline=False)
+        embed.add_field(name=f"Destination {d.idx}", value=dest_line(s, d, public, tick, live)[:1024], inline=False)
     elapsed = int(time.time() - s.started)
-    foot = f"Elapsed {elapsed // 60:02d}:{elapsed % 60:02d}"
+    foot = f"⏱️ {elapsed // 60:02d}:{elapsed % 60:02d}"
     if s.ready_at:
         left = max(0, int(s.ttl - (time.time() - s.ready_at)))
         foot += f"  •  Session closes in {left // 60} min"
@@ -153,9 +264,17 @@ def migration_embed(s: MigrationSession, title: str = "🚚 VPS migration",
 
 
 # ---------- backup job ----------
-async def start_backup_job(channel, recipient_ids: list[int], include_servers: bool,
-                           title: str = "Backup", include_panel: bool = True) -> str:
-    """Returns 'ok', 'busy' or 'nodm'. Progress goes to the channel (masked) and to a DM (full)."""
+def owner_ids() -> list[int]:
+    return sorted(C.OWNER_IDS)
+
+
+async def start_backup_job(channel, requester_id: int, include_servers: bool, title: str = "Backup",
+                           include_panel: bool = True, strict: bool = True) -> str:
+    """Returns 'ok', 'busy' or 'nodm'.
+
+    Live progress goes to the channel (masked) and to ONE DM (the requester; for scheduled backups the
+    first person who can be reached). The final link + password go by DM to the requester AND every owner.
+    """
     global _running
     if _running:
         return "busy"
@@ -163,9 +282,10 @@ async def start_backup_job(channel, recipient_ids: list[int], include_servers: b
     try:
         prog = Progress()
         heading = f"📦 {title} in progress"
+        candidates = [requester_id] if strict else [requester_id] + [o for o in owner_ids() if o != requester_id]
 
         dm_user = dm_msg = None
-        for uid in recipient_ids:
+        for uid in candidates:
             try:
                 user = client.get_user(uid) or await client.fetch_user(uid)
                 dm_msg = await user.send(embed=progress_embed(prog, heading))
@@ -184,69 +304,100 @@ async def start_backup_job(channel, recipient_ids: list[int], include_servers: b
             except discord.HTTPException:
                 ch_msg = None
 
-        spawn(_backup_job(prog, title, include_servers, include_panel, dm_user, dm_msg, ch_msg))
+        notify = [requester_id] + [o for o in owner_ids() if o != requester_id]
+        spawn(_backup_job(prog, title, include_servers, include_panel, dm_user, dm_msg, ch_msg,
+                          notify, requester_id))
         return "ok"
     except BaseException:
         _running = False        # never leave the bot stuck on "backup running"
         raise
 
 
-async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_msg, ch_msg):
+def result_embed(result: dict, prog: Progress, title: str, requester_id: int) -> discord.Embed:
+    steps = prog.steps
+    ok = sum(1 for s in steps if s["status"] == "done")
+    bad = [s for s in steps if s["status"] in ("failed", "skipped")]
+    elapsed = int(time.time() - prog.started)
+    embed = discord.Embed(title="🔐 Your backup is ready", color=discord.Color.green())
+    embed.add_field(name="🔗 Link", value=result["link"] or "—", inline=False)
+    embed.add_field(name="🔑 Password",
+                    value=(f"||`{result['password']}`||" if result["password"]
+                           else "⚠️ Could not be set — the folder is NOT password protected"),
+                    inline=False)
+    embed.add_field(name="📊 Summary",
+                    value=f"{ok}/{len(steps)} backed up • {human(prog.uploaded)} • {fmt_dur(elapsed)}",
+                    inline=False)
+    embed.add_field(name="👤 Started by", value=f"<@{requester_id}> • {title}", inline=False)
+    icons = {"OK": "✅", "SKIPPED": "⚠️", "FAILED": "❌"}
+    rows = result.get("rows") or []
+    if rows:
+        lines = [f"{icons.get(r['status'], '❔')} {r['name'][:40]}" +
+                 (f" — {human(r['size'])}" if r.get("size") else "") for r in rows[:12]]
+        if len(rows) > 12:
+            lines.append(f"…and {len(rows) - 12} more (see the index file in the folder)")
+        embed.add_field(name="🖥️ Servers", value="\n".join(lines)[:1024], inline=False)
+    issues = [f"• {s['name'][:50]}: {s.get('note', '')[:70]}" for s in bad[:8]] + \
+             [f"• {n[:100]}" for n in result["notes"]]
+    if issues:
+        embed.add_field(name="⚠️ Warnings", value="\n".join(issues)[:1024], inline=False)
+    embed.set_footer(text="Keep this link and password private — the backup contains secrets.")
+    return embed
+
+
+async def dm_many(user_ids: list[int], **kw) -> int:
+    """DM every id (duplicates removed). Returns how many people were reached."""
+    reached = 0
+    for uid in dict.fromkeys(user_ids):
+        try:
+            user = client.get_user(uid) or await client.fetch_user(uid)
+            await user.send(**kw)
+            reached += 1
+        except discord.HTTPException:
+            log.warning("could not DM %s", uid)
+    return reached
+
+
+async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_msg, ch_msg,
+                      notify_ids, requester_id):
     global _running
+    tick = 0
+
+    async def push(state: str = "run", heading: str | None = None, color=None):
+        for msg, pub in ((dm_msg, False), (ch_msg, True)):
+            if msg is None:
+                continue
+            try:
+                await msg.edit(embed=progress_embed(prog, heading or f"📦 {title} in progress", color,
+                                                    public=pub, tick=tick, state=state))
+            except discord.HTTPException:
+                pass
 
     async def updater():
+        nonlocal tick
+        last_presence = 0.0
         while not prog.done:
-            for msg, pub in ((dm_msg, False), (ch_msg, True)):
-                if msg is None:
-                    continue
-                try:
-                    await msg.edit(embed=progress_embed(prog, f"📦 {title} in progress", public=pub))
-                except discord.HTTPException:
-                    pass
-            await asyncio.sleep(3)
+            tick += 1
+            await push()
+            if time.time() - last_presence > 20:       # Discord allows only a few presence updates
+                last_presence = time.time()
+                await set_presence(f"backup {prog.percent() * 100:.0f}% • /help")
+            await asyncio.sleep(2)
 
     upd = asyncio.create_task(updater())
     try:
         result = await asyncio.to_thread(run_backup, include_servers, prog, include_panel)
         prog.done = True
         await upd
+        await push("ok", f"✅ {title} complete", discord.Color.green())
 
-        for msg, pub in ((dm_msg, False), (ch_msg, True)):
-            if msg is not None:
-                try:
-                    await msg.edit(embed=progress_embed(prog, f"✅ {title} complete", discord.Color.green(),
-                                                        public=pub))
-                except discord.HTTPException:
-                    pass
-
-        steps = prog.steps
-        ok = sum(1 for s in steps if s["status"] == "done")
-        bad = [s for s in steps if s["status"] in ("failed", "skipped")]
-        elapsed = int(time.time() - prog.started)
-        embed = discord.Embed(title="🔐 Your backup is ready", color=discord.Color.green())
-        embed.add_field(name="Link", value=result["link"] or "—", inline=False)
-        embed.add_field(name="Password",
-                        value=(f"||`{result['password']}`||" if result["password"]
-                               else "⚠️ Could not be set — the folder is NOT password protected"),
-                        inline=False)
-        embed.add_field(name="Summary",
-                        value=f"{ok}/{len(steps)} backed up • {human(prog.uploaded)} • "
-                              f"{elapsed // 60}m {elapsed % 60}s",
-                        inline=False)
-        issues = [f"• {s['name'][:50]}: {s.get('note', '')[:70]}" for s in bad[:8]] + \
-                 [f"• {n[:100]}" for n in result["notes"]]
-        if issues:
-            embed.add_field(name="⚠️ Warnings", value="\n".join(issues)[:1024], inline=False)
-        embed.set_footer(text="Keep this link and password private — the backup contains secrets.")
         store.record_backup({"time": time.time(), "ok": True, "size": prog.uploaded,
-                             "steps": len(steps), "title": title})
-        try:
-            await dm_user.send(embed=embed)
-        except discord.HTTPException:
-            log.exception("backup finished but the DM with the link could not be sent")
+                             "steps": len(prog.steps), "title": title, "by": requester_id})
+        reached = await dm_many(notify_ids, embed=result_embed(result, prog, title, requester_id))
+        if reached == 0:
+            log.error("backup finished but nobody could be DMed")
             if ch_msg is not None:
                 try:
-                    await ch_msg.channel.send("⚠️ Backup finished, but I couldn't DM the link. "
+                    await ch_msg.channel.send("⚠️ Backup finished, but I couldn't DM the link to anyone. "
                                               "Enable DMs from server members and run `/backup` again.")
                 except discord.HTTPException:
                     pass
@@ -255,20 +406,14 @@ async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_m
         prog.done = True
         await upd
         prog.stage = "Failed"
-        for msg, pub in ((dm_msg, False), (ch_msg, True)):
-            if msg is not None:
-                try:
-                    await msg.edit(embed=progress_embed(prog, f"❌ {title} failed", discord.Color.red(),
-                                                        public=pub))
-                except discord.HTTPException:
-                    pass
-        try:
-            await dm_user.send(f"❌ {title} failed: `{str(e)[:1500]}`")
-        except discord.HTTPException:
-            pass
-        store.record_backup({"time": time.time(), "ok": False, "error": str(e)[:200], "title": title})
+        await push("fail", f"❌ {title} failed", discord.Color.red())
+        await dm_many(notify_ids, content=f"❌ {title} (started by <@{requester_id}>) failed: `{str(e)[:1500]}`",
+                      allowed_mentions=discord.AllowedMentions.none())
+        store.record_backup({"time": time.time(), "ok": False, "error": str(e)[:200], "title": title,
+                             "by": requester_id})
     finally:
         _running = False
+        await set_presence()
 
 
 # ---------- scheduler (auto backups) ----------
@@ -285,9 +430,8 @@ async def scheduler():
                         channel = client.get_channel(s["channel_id"]) or await client.fetch_channel(s["channel_id"])
                     except discord.HTTPException:
                         channel = None
-                recipients = [s["user_id"]] + [o for o in C.OWNER_IDS if o != s["user_id"]]
-                status = await start_backup_job(channel, recipients, s["include_servers"], "Scheduled backup",
-                                                s.get("include_panel", True))
+                status = await start_backup_job(channel, s["user_id"], s["include_servers"], "Scheduled backup",
+                                                s.get("include_panel", True), strict=False)
                 if status == "nodm" and channel is not None:
                     try:
                         await channel.send("❌ Scheduled backup skipped: I couldn't DM anyone to deliver the "
@@ -299,33 +443,40 @@ async def scheduler():
         await asyncio.sleep(30)
 
 
+def scope_text(servers: bool, panel: bool) -> str:
+    if servers and panel:
+        return "all servers + panel"
+    return "all servers" if servers else "panel only"
+
+
 # ---------- /backup ----------
-@tree.command(name="backup", description="Back up every Wings server (one archive each) to Gofile, DM the password")
+@tree.command(name="backup", description="Back up every Wings server (one archive each) to Gofile - fast, in parallel")
 @app_commands.describe(servers="Back up every server on this Wings node, one archive per server (default: yes)",
                        panel="Also back up the panel files + Wings config (+ database if configured) (default: yes)")
 async def backup(interaction: discord.Interaction, servers: bool = True, panel: bool = True):
     if not await require_admin(interaction):
         return
     if not servers and not panel:
-        await reply(interaction, "Choose at least one: `servers` or `panel`.")
+        await reply_embed(interaction, note_embed("Nothing selected", "Choose at least one: `servers` or `panel`.",
+                                                  discord.Color.orange()))
         return
     await interaction.response.defer(ephemeral=True)
-    status = await start_backup_job(interaction.channel, [interaction.user.id], servers, "Backup", panel)
+    status = await start_backup_job(interaction.channel, interaction.user.id, servers, "Backup", panel)
     if status == "busy":
-        await interaction.followup.send("⏳ A backup is already running. Please wait for it to finish.", ephemeral=True)
+        embed = note_embed("⏳ A backup is already running", "Please wait for it to finish.", discord.Color.orange())
     elif status == "nodm":
-        await interaction.followup.send(
-            "❌ I can't DM you. Enable *Direct Messages* from server members in this server's privacy "
-            "settings, then try again.", ephemeral=True)
+        embed = note_embed("❌ I can't DM you",
+                           "Enable *Direct Messages* from server members in this server's privacy settings, "
+                           "then try again.", discord.Color.red())
     else:
-        await interaction.followup.send("✅ Backup started! Live progress is in this channel and in your DMs.",
-                                        ephemeral=True)
-
-
-def scope_text(servers: bool, panel: bool) -> str:
-    if servers and panel:
-        return "all servers + panel"
-    return "all servers" if servers else "panel only"
+        owners = [o for o in owner_ids() if o != interaction.user.id]
+        extra = f" and **{len(owners)} owner(s)**" if owners else ""
+        embed = note_embed(
+            "🚀 Backup started",
+            f"**{scope_text(servers, panel)}** • up to {C.BACKUP_PARALLEL} at the same time\n"
+            f"Live progress: this channel + your DMs.\nThe link and password will be DMed to you{extra}.",
+            discord.Color.green())
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 # ---------- /servers ----------
@@ -333,9 +484,9 @@ def scope_text(servers: bool, panel: bool) -> str:
 async def servers_command(interaction: discord.Interaction):
     if not await require_admin(interaction):
         return
-    await interaction.response.defer(ephemeral=True)
-    found, notes = await asyncio.to_thread(wings.discover_servers)
-    lines = [f"{i}. **{s['name'][:50]}** — `{s['state']}` — `{s['uuid'][:8]}`" for i, s in enumerate(found[:40], 1)]
+    found, notes = await run_with_spinner(interaction, "Scanning this Wings node…", wings.discover_servers)
+    lines = [f"`{i:>2}.` **{s['name'][:50]}** — `{s['state']}` — `{s['uuid'][:8]}`"
+             for i, s in enumerate(found[:40], 1)]
     if len(found) > 40:
         lines.append(f"…and {len(found) - 40} more")
     embed = discord.Embed(title=f"🖥️ Servers on this node ({len(found)})",
@@ -343,7 +494,7 @@ async def servers_command(interaction: discord.Interaction):
                           color=discord.Color.blurple())
     if notes:
         embed.add_field(name="Notes", value="\n".join(f"• {n}" for n in notes)[:1024], inline=False)
-    await interaction.followup.send(embed=embed, ephemeral=True)
+    await interaction.edit_original_response(embed=embed)
 
 
 # ---------- /schedule ----------
@@ -358,13 +509,17 @@ async def schedule_set(interaction: discord.Interaction, hours: app_commands.Ran
     if not await require_admin(interaction):
         return
     if not servers and not panel:
-        await reply(interaction, "Choose at least one: `servers` or `panel`.")
+        await reply_embed(interaction, note_embed("Nothing selected", "Choose at least one: `servers` or `panel`.",
+                                                  discord.Color.orange()))
         return
     s = store.set_schedule(float(hours), interaction.channel_id or 0, interaction.user.id, servers, panel)
-    await interaction.response.send_message(
-        f"⏰ Automatic backups are **ON**: every **{hours:g} h** ({scope_text(servers, panel)}).\n"
-        f"Next run: <t:{int(s['next_run'])}:R>. Progress appears in this channel; the link and password are "
-        f"sent to {interaction.user.mention} by DM.")
+    embed = note_embed(
+        "⏰ Automatic backups: ON",
+        f"Every **{hours:g} h** • {scope_text(servers, panel)}\n"
+        f"Next run: <t:{int(s['next_run'])}:R>\n"
+        f"Progress appears in this channel. The link and password are DMed to {interaction.user.mention} "
+        f"and to the owners.", discord.Color.green())
+    await interaction.response.send_message(embed=embed)
 
 
 @schedule_group.command(name="off", description="Turn automatic backups off")
@@ -372,9 +527,10 @@ async def schedule_off(interaction: discord.Interaction):
     if not await require_admin(interaction):
         return
     if store.clear_schedule():
-        await interaction.response.send_message("⏹️ Automatic backups are now **OFF**.")
+        await interaction.response.send_message(embed=note_embed("⏹️ Automatic backups: OFF",
+                                                                 "No more scheduled backups.", discord.Color.red()))
     else:
-        await reply(interaction, "Automatic backups were not enabled.")
+        await reply_embed(interaction, note_embed("Automatic backups were not enabled", "Nothing to turn off."))
 
 
 @schedule_group.command(name="status", description="Show the current auto-backup schedule")
@@ -383,12 +539,14 @@ async def schedule_status(interaction: discord.Interaction):
         return
     s = store.schedule()
     if not s:
-        await reply(interaction, "Automatic backups are **OFF**. Use `/schedule set hours:2` to enable them.")
+        await reply_embed(interaction, note_embed(
+            "⏰ Automatic backups: OFF", "Use `/schedule set hours:2` to enable them.", discord.Color.light_grey()))
         return
-    await reply(interaction,
-                f"⏰ Every **{s['hours']:g} h** • {scope_text(s['include_servers'], s.get('include_panel', True))}\n"
-                f"Next run: <t:{int(s['next_run'])}:R> • Channel: <#{s['channel_id']}> • "
-                f"DM to: <@{s['user_id']}>")
+    await reply_embed(interaction, note_embed(
+        "⏰ Automatic backups: ON",
+        f"Every **{s['hours']:g} h** • {scope_text(s['include_servers'], s.get('include_panel', True))}\n"
+        f"Next run: <t:{int(s['next_run'])}:R>\nChannel: <#{s['channel_id']}> • DM to: <@{s['user_id']}> + owners",
+        discord.Color.green()))
 
 
 tree.add_command(schedule_group)
@@ -398,17 +556,19 @@ tree.add_command(schedule_group)
 admin_group = app_commands.Group(name="admin", description="Manage who can use the bot (owner only)")
 
 
-@admin_group.command(name="add", description="Let a user run /backup, /schedule and /status")
+@admin_group.command(name="add", description="Let a user run /backup, /schedule, /servers and /status")
 @app_commands.describe(user="The user to promote")
 async def admin_add(interaction: discord.Interaction, user: discord.User):
     if not await require_owner(interaction):
         return
     if user.bot:
-        await reply(interaction, "Bots can't be admins.")
+        await reply_embed(interaction, note_embed("Not possible", "Bots can't be admins.", discord.Color.orange()))
     elif store.add_admin(user.id):
-        await reply(interaction, f"✅ {user.mention} is now an admin.")
+        await reply_embed(interaction, note_embed(
+            "✅ Admin added", f"{user.mention} can now run backups. Their backup details are DMed to them "
+                             f"and to the owners.", discord.Color.green()))
     else:
-        await reply(interaction, f"{user.mention} is already an owner/admin.")
+        await reply_embed(interaction, note_embed("Already allowed", f"{user.mention} is already an owner/admin."))
 
 
 @admin_group.command(name="remove", description="Remove a user's admin access")
@@ -417,9 +577,11 @@ async def admin_remove(interaction: discord.Interaction, user: discord.User):
     if not await require_owner(interaction):
         return
     if store.remove_admin(user.id):
-        await reply(interaction, f"✅ {user.mention} is no longer an admin.")
+        await reply_embed(interaction, note_embed("✅ Admin removed", f"{user.mention} is no longer an admin.",
+                                                  discord.Color.green()))
     else:
-        await reply(interaction, f"{user.mention} is not an admin (owners can only be changed in `.env`).")
+        await reply_embed(interaction, note_embed(
+            "Not an admin", f"{user.mention} is not an admin (owners can only be changed in `.env`)."))
 
 
 @admin_group.command(name="list", description="Show owners and admins")
@@ -428,44 +590,58 @@ async def admin_list(interaction: discord.Interaction):
         return
     owners = " ".join(f"<@{o}>" for o in sorted(C.OWNER_IDS)) or "—"
     admins = " ".join(f"<@{a}>" for a in store.admins()) or "—"
-    await reply(interaction, f"👑 **Owners:** {owners}\n🛡️ **Admins:** {admins}",
-                allowed_mentions=discord.AllowedMentions.none())
+    await reply_embed(interaction, note_embed("👥 Access list", f"👑 **Owners:** {owners}\n🛡️ **Admins:** {admins}"),
+                      allowed_mentions=discord.AllowedMentions.none())
 
 
 tree.add_command(admin_group)
 
 
 # ---------- /status ----------
-@tree.command(name="status", description="Show bot status, schedule and the last backup")
+def _gather_status():
+    found, notes = wings.discover_servers()
+    try:
+        du = shutil.disk_usage("/")
+    except OSError:
+        du = None
+    return found, notes, du
+
+
+@tree.command(name="status", description="Show bot status, schedule, servers and the last backup")
 async def status_command(interaction: discord.Interaction):
     if not await require_admin(interaction):
         return
+    found, notes, du = await run_with_spinner(interaction, "Checking everything…", _gather_status)
     embed = discord.Embed(title="🖥️ Bot status", color=discord.Color.blurple())
     up = int(time.time() - START_TIME)
-    embed.add_field(name="Uptime", value=f"{up // 3600}h {(up % 3600) // 60}m", inline=True)
-    embed.add_field(name="Backup running", value="yes" if _running else "no", inline=True)
-    embed.add_field(name="Migration running",
+    embed.add_field(name="🟥 Presence", value="Do Not Disturb", inline=True)
+    embed.add_field(name="⏱️ Uptime", value=f"{up // 3600}h {(up % 3600) // 60}m", inline=True)
+    embed.add_field(name="📦 Backup running", value="yes" if _running else "no", inline=True)
+    embed.add_field(name="🚚 Migration running",
                     value="yes" if (_migration and not _migration.stopped) else "no", inline=True)
-    try:
-        du = shutil.disk_usage("/")
-        embed.add_field(name="Disk (/)", value=f"{human(du.used)} used of {human(du.total)} "
-                                               f"({human(du.free)} free)", inline=False)
-    except OSError:
-        pass
+    api_ok = not any("Wings API" in n for n in notes)
+    embed.add_field(name="🎮 Wings servers",
+                    value=f"{len(found)} found • names {'✅ from Wings' if api_ok else '⚠️ API not reachable'}",
+                    inline=True)
+    embed.add_field(name="⚡ Speed", value=f"{C.BACKUP_PARALLEL} parallel • gzip level {C.BACKUP_LEVEL}", inline=True)
+    if du:
+        embed.add_field(name="💾 Disk (/)", value=f"{human(du.used)} used of {human(du.total)} "
+                                                  f"({human(du.free)} free)", inline=False)
     s = store.schedule()
-    embed.add_field(name="Auto backup",
+    embed.add_field(name="⏰ Auto backup",
                     value=(f"every {s['hours']:g} h, next <t:{int(s['next_run'])}:R>" if s else "off"),
                     inline=False)
     lb = store.data.get("last_backup")
     if lb:
+        who = f" • by <@{lb['by']}>" if lb.get("by") else ""
         if lb.get("ok"):
-            txt = f"✅ <t:{int(lb['time'])}:R> • {lb.get('title', 'Backup')} • {human(lb.get('size', 0))}"
+            txt = f"✅ <t:{int(lb['time'])}:R> • {lb.get('title', 'Backup')} • {human(lb.get('size', 0))}{who}"
         else:
-            txt = f"❌ <t:{int(lb['time'])}:R> • {lb.get('error', 'failed')[:150]}"
+            txt = f"❌ <t:{int(lb['time'])}:R> • {lb.get('error', 'failed')[:150]}{who}"
     else:
         txt = "No backup yet"
-    embed.add_field(name="Last backup", value=txt, inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    embed.add_field(name="🗂️ Last backup", value=txt, inline=False)
+    await interaction.edit_original_response(embed=embed)
 
 
 # ---------- /migrate ----------
@@ -519,13 +695,14 @@ async def migrate_start(interaction: discord.Interaction, destinations: app_comm
 
 async def _migration_job(session: MigrationSession, user, dm_msg, ch_msg):
     global _migration
+    tick = 0
 
-    async def refresh(title="🚚 VPS migration", color=None):
+    async def refresh(title="🚚 VPS migration", color=None, live=True):
         for msg, pub in ((dm_msg, False), (ch_msg, True)):
             if msg is None:
                 continue
             try:
-                await msg.edit(embed=migration_embed(session, title, color, public=pub))
+                await msg.edit(embed=migration_embed(session, title, color, public=pub, tick=tick, live=live))
             except discord.HTTPException:
                 pass
 
@@ -534,6 +711,7 @@ async def _migration_job(session: MigrationSession, user, dm_msg, ch_msg):
     outcome = "done"
     try:
         while True:
+            tick += 1
             if start_task.done() and not sent_instructions:
                 exc = start_task.exception()
                 if exc:
@@ -553,7 +731,7 @@ async def _migration_job(session: MigrationSession, user, dm_msg, ch_msg):
                     outcome = "expired"
                     break
             await refresh()
-            await asyncio.sleep(3)
+            await asyncio.sleep(2)
     except Exception as e:
         log.exception("migration failed")
         session.stage = f"Error: {str(e)[:200]}"
@@ -575,7 +753,7 @@ async def _migration_job(session: MigrationSession, user, dm_msg, ch_msg):
                          "cancelled": "Session closed. The temporary server and tunnel were shut down.",
                          "expired": "The time limit was reached. The temporary server and tunnel were shut down.",
                          "error": session.stage}[outcome]
-        await refresh(title, color)
+        await refresh(title, color, live=False)
         _migration = None
 
 
@@ -615,7 +793,8 @@ async def migrate_status(interaction: discord.Interaction):
     if not await require_owner(interaction):
         return
     if _migration and not _migration.stopped:
-        await interaction.response.send_message(embed=migration_embed(_migration, public=True), ephemeral=True)
+        await interaction.response.send_message(embed=migration_embed(_migration, public=True, tick=int(time.time())),
+                                                ephemeral=True)
     else:
         await reply(interaction, "No migration session is open.")
 
@@ -623,40 +802,142 @@ async def migrate_status(interaction: discord.Interaction):
 tree.add_command(migrate_group)
 
 
-# ---------- /help ----------
+# ---------- /help (interactive) ----------
+HELP_TOPICS = [
+    ("home", "🏠", "Overview", "What this bot does"),
+    ("backup", "📦", "Backups", "/backup - fast, one archive per server"),
+    ("schedule", "⏰", "Auto backups", "/schedule - backup every N hours"),
+    ("info", "🖥️", "Servers & status", "/servers and /status"),
+    ("admin", "🛡️", "Admins & access", "Who can do what"),
+    ("migrate", "🚚", "VPS migration", "Copy this VPS to another one"),
+    ("tips", "💡", "Tips & safety", "Good to know"),
+]
+
+LEVEL_BADGE = {"owner": "👑 Owner", "admin": "🛡️ Admin", "member": "👤 Member"}
+
+
+def help_page(key: str, level: str) -> discord.Embed:
+    e = discord.Embed(color=discord.Color.blurple())
+    if key == "backup":
+        e.title = "📦 Backups"
+        e.description = (
+            "`/backup` — backs up **every server on this Wings node**, each in its **own archive named after "
+            "the server**, plus the panel files + Wings config.\n\n"
+            "**Options**\n"
+            "`servers:False` — panel only\n"
+            "`panel:False` — servers only (no panel or database needed)\n\n"
+            "**How it works**\n"
+            f"⚡ Up to **{C.BACKUP_PARALLEL} archives** are compressed and uploaded at the same time\n"
+            "🗜️ Multi-core compression (pigz) when installed\n"
+            "📁 One password-protected Gofile folder with an **index file** (server name → archive)\n"
+            "🎞️ Live animated progress in the channel (names hidden) and in your DMs\n\n"
+            "**Who gets the link + password?** The admin who started it **and every owner**, by DM.")
+    elif key == "schedule":
+        e.title = "⏰ Auto backups"
+        e.description = (
+            "`/schedule set hours:2` — backup every N hours (0.5 – 168)\n"
+            "`/schedule set hours:6 panel:False` — servers only\n"
+            "`/schedule status` — when the next run is\n"
+            "`/schedule off` — stop\n\n"
+            "The schedule survives restarts. Progress is posted in the channel where you set it; the link and "
+            "password go to the admin who set it **and the owners**. If nobody can be reached by DM the run is "
+            "skipped.")
+    elif key == "info":
+        e.title = "🖥️ Servers & status"
+        e.description = (
+            "`/servers` — lists the servers found on this node (name, state, UUID). Use it to check that the "
+            "names are detected.\n"
+            "`/status` — uptime, disk, Wings servers, speed settings, schedule and the last backup (with who "
+            "started it).\n\n"
+            "Both are for **admins**.")
+    elif key == "admin":
+        e.title = "🛡️ Admins & access"
+        e.description = (
+            "**👑 Owners** (IDs in `.env`) — everything, including `/admin add`, `/admin remove` and `/migrate`\n"
+            "**🛡️ Admins** — `/backup`, `/schedule`, `/servers`, `/status`, `/admin list`\n"
+            "**👤 Members** — `/help`\n\n"
+            "`/admin add @user` • `/admin remove @user` (owners) • `/admin list`\n\n"
+            "When an admin runs a backup, the details go to **their DM and to every owner's DM**, so owners "
+            "always know who made a backup.")
+    elif key == "migrate":
+        e.title = "🚚 VPS migration (owners)"
+        e.description = (
+            "`/migrate start` — copy this VPS's data to 1–2 other VPSes\n"
+            "`/migrate status` • `/migrate cancel`\n\n"
+            "**How it works** (no SSH or passwords)\n"
+            "1️⃣ The bot opens a small token-protected server + a temporary Cloudflare tunnel\n"
+            "2️⃣ You get **one command per destination** by DM\n"
+            "3️⃣ Paste it as **root** on each destination (for example in its sshx terminal)\n"
+            "4️⃣ Watch the animated progress bar — everything shuts down when it's done\n\n"
+            "Files with the same path on the destination are overwritten.")
+    elif key == "tips":
+        e.title = "💡 Tips & safety"
+        e.description = (
+            "🔓 Keep **Direct Messages** open — links and passwords are only sent by DM.\n"
+            "🔐 Backups contain secrets (panel `.env`, Wings token). Keep the link and password private.\n"
+            "💾 Set `BACKUP_TMP_DIR` to a folder with free space for your biggest server.\n"
+            "⚡ Tune speed with `BACKUP_PARALLEL` (default 3) and `BACKUP_LEVEL` (1 = fastest).\n"
+            "🟥 The bot stays on **Do Not Disturb** — that's normal.\n"
+            "🗄️ The panel database is optional; server backups never need it.")
+    else:
+        e.title = "✨ VPS Backup Bot"
+        e.description = (
+            "Backs up every **Wings server** (one archive per server), the panel and Wings config to a "
+            "password-protected **Gofile** folder — fast, in parallel, with live animated progress.\n\n"
+            "**Quick start**\n"
+            "▫️ `/backup` — back everything up now\n"
+            "▫️ `/schedule set hours:3` — do it automatically\n"
+            "▫️ `/servers` — see what the bot found\n\n"
+            "👇 **Pick a topic from the menu below.**")
+    e.set_footer(text=f"Your access: {LEVEL_BADGE.get(level, level)}")
+    return e
+
+
+class HelpSelect(discord.ui.Select):
+    def __init__(self, level: str, current: str = "home"):
+        self.level = level
+        super().__init__(
+            placeholder="📖 Choose a topic…",
+            options=[discord.SelectOption(label=label, value=key, emoji=emoji, description=desc,
+                                          default=(key == current))
+                     for key, emoji, label, desc in HELP_TOPICS])
+
+    async def callback(self, interaction: discord.Interaction):
+        key = self.values[0]
+        for opt in self.options:
+            opt.default = opt.value == key
+        await interaction.response.edit_message(embed=help_page(key, self.level), view=self.view)
+
+
+class HelpView(discord.ui.View):
+    def __init__(self, level: str):
+        super().__init__(timeout=180)
+        self.message: discord.Message | None = None
+        self.add_item(HelpSelect(level))
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
 @tree.command(name="help", description="Show what this bot can do")
 async def help_command(interaction: discord.Interaction):
-    embed = discord.Embed(
-        title="VPS Backup Bot",
-        description="Backs up your panel and servers to Gofile, runs scheduled backups and can copy a VPS "
-                    "to other VPSes. Passwords and links are only sent by DM.",
-        color=discord.Color.blurple(),
-    )
-    embed.add_field(
-        name="Backups (admins)",
-        value="`/backup` — **every Wings server (one archive per server, named after it)** + panel, "
-              "live progress bar here and in your DMs\n"
-              "`/backup panel:False` — servers only (no panel / database needed)\n"
-              "`/backup servers:False` — panel only\n"
-              "`/servers` — list the servers found on this node",
-        inline=False)
-    embed.add_field(
-        name="Auto backups (admins)",
-        value="`/schedule set hours:2` — back up every N hours\n"
-              "`/schedule off` • `/schedule status`",
-        inline=False)
-    embed.add_field(
-        name="Info (admins)",
-        value="`/status` — uptime, disk, schedule, last backup\n`/admin list` — owners and admins",
-        inline=False)
-    embed.add_field(
-        name="Owner only",
-        value="`/admin add` • `/admin remove` — manage admins\n"
-              "`/migrate start` — copy this VPS's data to 1-2 other VPSes (you paste one command on each)\n"
-              "`/migrate status` • `/migrate cancel`",
-        inline=False)
-    embed.set_footer(text="Keep your DMs open so the bot can send you passwords and commands.")
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    level = access_level(interaction.user.id)
+    frames = ["✨ Opening help", "✨ Opening help .", "✨ Opening help . .", "✨ Opening help . . ."]
+    await interaction.response.send_message(embed=discord.Embed(title=frames[0], color=pulse(0)), ephemeral=True)
+    for i, f in enumerate(frames[1:], 1):
+        await asyncio.sleep(0.4)
+        try:
+            await interaction.edit_original_response(embed=discord.Embed(title=f, color=pulse(i)))
+        except discord.HTTPException:
+            break
+    view = HelpView(level)
+    view.message = await interaction.edit_original_response(embed=help_page("home", level), view=view)
 
 
 @tree.error
@@ -670,7 +951,8 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 @client.event
 async def on_ready():
-    log.info("Logged in as %s", client.user)
+    await set_presence()
+    log.info("Logged in as %s (status: Do Not Disturb)", client.user)
 
 
 if __name__ == "__main__":
