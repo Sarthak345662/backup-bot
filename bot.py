@@ -2,13 +2,14 @@ import asyncio
 import logging
 import shutil
 import time
+from typing import Optional
 
 import discord
 from discord import app_commands
 
 import config as C
 import wings
-from backup import Progress, human, run_backup
+from backup import PHASES, Cancelled, Progress, human, run_backup
 from migrate import MigrationSession, parse_paths, DEFAULT_PATHS
 from store import Store
 
@@ -36,16 +37,34 @@ async def set_presence(text: str = IDLE_TEXT) -> None:
 class Bot(discord.Client):
     async def setup_hook(self):
         # runs ONCE (on_ready can fire again after every reconnect, which used to wipe the commands)
+        synced_guild = False
         if C.GUILD_ID:
             guild = discord.Object(id=C.GUILD_ID)
-            tree.copy_global_to(guild=guild)
-            await tree.sync(guild=guild)       # instant
-            tree.clear_commands(guild=None)    # remove old slow global copies (no duplicates)
-            await tree.sync()
-            log.info("Commands synced instantly to guild %s", C.GUILD_ID)
+            try:
+                tree.copy_global_to(guild=guild)
+                await tree.sync(guild=guild)       # instant
+                synced_guild = True
+            except discord.Forbidden:
+                # error 50001 "Missing Access": the bot is not in that server, the GUILD_ID is wrong, or the bot was
+                # invited without the `applications.commands` scope. Never crash because of it.
+                log.error("Cannot sync commands to guild %s (403 Missing Access). Check that GUILD_ID is correct and "
+                          "the bot is in that server, and re-invite it with the `bot` + `applications.commands` scopes. "
+                          "Falling back to global commands (they can take up to ~1 hour to appear).", C.GUILD_ID)
+            except discord.HTTPException:
+                log.exception("Guild sync failed - falling back to global commands")
+        if synced_guild:
+            try:
+                tree.clear_commands(guild=None)    # remove old slow global copies (no duplicates)
+                await tree.sync()
+                log.info("Commands synced instantly to guild %s", C.GUILD_ID)
+            except discord.HTTPException:
+                log.exception("Could not remove the old global commands (not a problem)")
         else:
-            await tree.sync()                  # global: can take up to ~1 hour to appear
-            log.info("Commands synced globally (set GUILD_ID for instant commands)")
+            try:
+                await tree.sync()                  # global: can take up to ~1 hour to appear
+                log.info("Commands synced globally (set a correct GUILD_ID for instant commands)")
+            except discord.HTTPException:
+                log.exception("Global command sync failed")
         spawn(scheduler())
 
 
@@ -55,6 +74,7 @@ client = Bot(intents=intents, status=discord.Status.dnd, activity=activity())
 tree = app_commands.CommandTree(client)
 
 _running = False                       # a backup is in progress
+_current: Progress | None = None       # progress of the running backup (for /cancel)
 _migration: MigrationSession | None = None
 _tasks: set = set()
 
@@ -68,7 +88,38 @@ def spawn(coro) -> None:
 # ---------- animation helpers ----------
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 PULSE = [0x5865F2, 0x6A5BF5, 0x8B5CF6, 0x6A5BF5]
-PHASE = {"compress": ("🗜️", "Compressing"), "stream": ("🚀", "Compressing + uploading"), "upload": ("📤", "Uploading"), "database": ("🗄️", "Dumping database")}
+PHASE = {"compress": ("🗜️", "Compressing"), "stream": ("🚀", "Compressing + uploading"), "upload": ("📤", "Uploading"),
+         "database": ("🗄️", "Dumping database"), "zip": ("🗜️", "Zipping")}
+TIPS = [
+    "💡 Everything goes into ONE zip - download it and unzip, that's all.",
+    "💡 Press 🛑 Stop any time - nothing is left on the disk.",
+    "💡 Set BACKUP_EXCLUDE=*.log,cache to skip junk and make the zip smaller.",
+    "💡 /schedule set hours:6 makes backups run by themselves.",
+    "💡 The link and password only come by DM - this channel never sees them.",
+    "💡 Check your download with the SHA-256 file that sits next to the zip.",
+    "💡 /backup only:<server> backs up just ONE server.",
+]
+WAVE = "▁▂▃▄▅▆▇█▇▆▅▄▃▂"
+
+
+def wave(tick: int, width: int = 10) -> str:
+    """A little equalizer that moves while the bot is busy."""
+    return "".join(WAVE[(tick * 2 + i * 3) % len(WAVE)] for i in range(width))
+
+
+def stepper(p: Progress, tick: int, live: bool) -> str:
+    """🔎 Scan ▸ 🗜️ Zip ▸ 🧪 Verify ▸ 📤 Upload ▸ 🔐 Lock - done steps get a tick, the current one blinks."""
+    keys = [k for k, _, _ in PHASES]
+    cur = keys.index(p.phase) if p.phase in keys else 0
+    out = []
+    for i, (key, emoji, label) in enumerate(PHASES):
+        if p.complete or i < cur:
+            out.append(f"✅ {label}")
+        elif i == cur:
+            out.append(f"{emoji if (tick % 2 == 0 or not live) else '🔸'} **{label}**")
+        else:
+            out.append(f"▫️ {label}")
+    return "  ▸  ".join(out)
 
 
 def spin(t: int) -> str:
@@ -176,17 +227,28 @@ STATUS_EMOJI = {"pending": "⏳", "active": "🔄", "done": "✅", "failed": "�
 def progress_embed(p: Progress, title: str = "📦 Backup in progress", color: discord.Color | None = None,
                    public: bool = False, tick: int = 0, state: str = "run") -> discord.Embed:
     """Animated progress card. public=True hides server names and error details (safe for a channel).
-    state: run (animated) | ok | fail (frozen)."""
+    state: run (animated) | ok | fail | stop (frozen)."""
     live = state == "run"
     pct = p.percent()
     head = f"{spin(tick)} " if live else ""
-    desc = f"{head}**{p.stage}**\n`[{anim_bar(pct, tick, 20, live)}]` **{pct * 100:.0f}%**"
+    desc = ""
+    if p.single:
+        desc += stepper(p, tick, live) + "\n\n"
+    desc += f"{head}**{p.stage}**\n`[{anim_bar(pct, tick, 20, live)}]` **{pct * 100:.0f}%**"
+    if live:
+        desc += f"  `{wave(tick)}`"
     stats = []
     if p.speed():
         stats.append(f"⚡ {human(p.speed())}/s")
     eta = p.eta()
     if live and eta is not None:
         stats.append(f"⏱️ ~{fmt_dur(eta)} left")
+    if p.single and p.src_total and p.phase == "zip":
+        stats.append(f"📂 {human(p.src_read)} / {human(p.src_total)}")
+    elif p.single and p.phase == "upload" and p.zip_bytes:
+        stats.append(f"📤 {human(p.up_sent)} / {human(p.zip_bytes)}")
+    if p.single and p.files:
+        stats.append(f"📄 {p.files:,} files")
     if stats:
         desc += "\n" + "  •  ".join(stats)
     embed = discord.Embed(title=title, description=desc,
@@ -221,10 +283,16 @@ def progress_embed(p: Progress, title: str = "📦 Backup in progress", color: d
         lines.append(f"⏳ …and {len(pending) - 3} more waiting")
 
     finished = len(done) + len(problems)
-    embed.add_field(name=f"Steps ({finished}/{len(p.steps)})",
+    embed.add_field(name=f"Items ({finished}/{len(p.steps)})",
                     value="\n".join(lines)[:1024] or "—", inline=False)
     elapsed = int(time.time() - p.started)
-    embed.set_footer(text=f"⏱️ {elapsed // 60:02d}:{elapsed % 60:02d}  •  📤 {human(p.live_uploaded())} uploaded")
+    if p.single:
+        foot = f"⏱️ {elapsed // 60:02d}:{elapsed % 60:02d}  •  🗜️ zip {human(p.zip_bytes)}"
+        if live:
+            foot += "  •  " + TIPS[(tick // 6) % len(TIPS)]
+    else:
+        foot = f"⏱️ {elapsed // 60:02d}:{elapsed % 60:02d}  •  📤 {human(p.live_uploaded())} uploaded"
+    embed.set_footer(text=foot[:2000])
     return embed
 
 
@@ -268,14 +336,33 @@ def owner_ids() -> list[int]:
     return sorted(C.OWNER_IDS)
 
 
+class StopView(discord.ui.View):
+    """The red 🛑 Stop button under the live progress card (in the DM)."""
+
+    def __init__(self, prog: Progress):
+        super().__init__(timeout=None)
+        self.prog = prog
+
+    @discord.ui.button(label="Stop backup", emoji="🛑", style=discord.ButtonStyle.danger)
+    async def stop(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not store.is_admin(interaction.user.id):
+            await interaction.response.send_message("⛔ Only admins can stop a backup.", ephemeral=True)
+            return
+        self.prog.cancel.set()
+        button.disabled = True
+        button.label = "Stopping…"
+        await interaction.response.edit_message(view=self)
+
+
 async def start_backup_job(channel, requester_id: int, include_servers: bool, title: str = "Backup",
-                           include_panel: bool = True, strict: bool = True) -> str:
+                           include_panel: bool = True, strict: bool = True, mode: str | None = None,
+                           level: int | None = None, only: str | None = None) -> str:
     """Returns 'ok', 'busy' or 'nodm'.
 
     Live progress goes to the channel (masked) and to ONE DM (the requester; for scheduled backups the
     first person who can be reached). The final link + password go by DM to the requester AND every owner.
     """
-    global _running
+    global _running, _current
     if _running:
         return "busy"
     _running = True
@@ -285,10 +372,11 @@ async def start_backup_job(channel, requester_id: int, include_servers: bool, ti
         candidates = [requester_id] if strict else [requester_id] + [o for o in owner_ids() if o != requester_id]
 
         dm_user = dm_msg = None
+        stop_view = StopView(prog)
         for uid in candidates:
             try:
                 user = client.get_user(uid) or await client.fetch_user(uid)
-                dm_msg = await user.send(embed=progress_embed(prog, heading))
+                dm_msg = await user.send(embed=progress_embed(prog, heading), view=stop_view)
                 dm_user = user
                 break
             except discord.HTTPException:
@@ -305,8 +393,9 @@ async def start_backup_job(channel, requester_id: int, include_servers: bool, ti
                 ch_msg = None
 
         notify = [requester_id] + [o for o in owner_ids() if o != requester_id]
+        _current = prog
         spawn(_backup_job(prog, title, include_servers, include_panel, dm_user, dm_msg, ch_msg,
-                          notify, requester_id))
+                          notify, requester_id, mode, level, only))
         return "ok"
     except BaseException:
         _running = False        # never leave the bot stuck on "backup running"
@@ -318,15 +407,24 @@ def result_embed(result: dict, prog: Progress, title: str, requester_id: int) ->
     ok = sum(1 for s in steps if s["status"] == "done")
     bad = [s for s in steps if s["status"] in ("failed", "skipped")]
     elapsed = int(time.time() - prog.started)
+    z = result.get("zip")
     embed = discord.Embed(title="🔐 Your backup is ready", color=discord.Color.green())
     embed.add_field(name="🔗 Link", value=result["link"] or "—", inline=False)
     embed.add_field(name="🔑 Password",
                     value=(f"||`{result['password']}`||" if result["password"]
                            else "⚠️ Could not be set — the folder is NOT password protected"),
                     inline=False)
-    embed.add_field(name="📊 Summary",
-                    value=f"{ok}/{len(steps)} backed up • {human(prog.uploaded)} • {fmt_dur(elapsed)}",
-                    inline=False)
+    if z:
+        embed.add_field(name="📦 ZIP file", value=f"`{z['name']}`\n**{human(z['size'])}** • {z['files']:,} files • "
+                        f"{human(z['src'])} of data" + (f" • {z['saved_pct']:.0f}% smaller" if z["saved_pct"] >= 1 else ""),
+                        inline=False)
+        if z.get("sha256"):
+            embed.add_field(name="🧪 SHA-256", value=f"`{z['sha256']}`", inline=False)
+        embed.add_field(name="📊 Summary", value=f"{ok}/{len(steps)} items • {fmt_dur(elapsed)}", inline=False)
+    else:
+        embed.add_field(name="📊 Summary",
+                        value=f"{ok}/{len(steps)} backed up • {human(prog.uploaded)} • {fmt_dur(elapsed)}",
+                        inline=False)
     embed.add_field(name="👤 Started by", value=f"<@{requester_id}> • {title}", inline=False)
     icons = {"OK": "✅", "SKIPPED": "⚠️", "FAILED": "❌"}
     rows = result.get("rows") or []
@@ -334,7 +432,7 @@ def result_embed(result: dict, prog: Progress, title: str, requester_id: int) ->
         lines = [f"{icons.get(r['status'], '❔')} {r['name'][:40]}" +
                  (f" — {human(r['size'])}" if r.get("size") else "") for r in rows[:12]]
         if len(rows) > 12:
-            lines.append(f"…and {len(rows) - 12} more (see the index file in the folder)")
+            lines.append(f"…and {len(rows) - 12} more (see 00-BACKUP-INDEX.txt)")
         embed.add_field(name="🖥️ Servers", value="\n".join(lines)[:1024], inline=False)
     issues = [f"• {s['name'][:50]}: {s.get('note', '')[:70]}" for s in bad[:8]] + \
              [f"• {n[:100]}" for n in result["notes"]]
@@ -342,6 +440,15 @@ def result_embed(result: dict, prog: Progress, title: str, requester_id: int) ->
         embed.add_field(name="⚠️ Warnings", value="\n".join(issues)[:1024], inline=False)
     embed.set_footer(text="Keep this link and password private — the backup contains secrets.")
     return embed
+
+
+def result_view(result: dict) -> discord.ui.View | None:
+    link = result.get("link") or ""
+    if not link.startswith("http"):
+        return None
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Open backup", emoji="🔗", url=link))
+    return view
 
 
 async def dm_many(user_ids: list[int], **kw) -> int:
@@ -358,17 +465,18 @@ async def dm_many(user_ids: list[int], **kw) -> int:
 
 
 async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_msg, ch_msg,
-                      notify_ids, requester_id):
-    global _running
+                      notify_ids, requester_id, mode=None, level=None, only=None):
+    global _running, _current
     tick = 0
 
     async def push(state: str = "run", heading: str | None = None, color=None):
         for msg, pub in ((dm_msg, False), (ch_msg, True)):
             if msg is None:
                 continue
+            kw = {} if state == "run" else {"view": None}      # the Stop button goes away at the end
             try:
                 await msg.edit(embed=progress_embed(prog, heading or f"📦 {title} in progress", color,
-                                                    public=pub, tick=tick, state=state))
+                                                    public=pub, tick=tick, state=state), **kw)
             except discord.HTTPException:
                 pass
 
@@ -385,14 +493,18 @@ async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_m
 
     upd = asyncio.create_task(updater())
     try:
-        result = await asyncio.to_thread(run_backup, include_servers, prog, include_panel)
+        result = await asyncio.to_thread(run_backup, include_servers, prog, include_panel, mode, level, only)
         prog.done = True
         await upd
         await push("ok", f"✅ {title} complete", discord.Color.green())
 
-        store.record_backup({"time": time.time(), "ok": True, "size": prog.uploaded,
-                             "steps": len(prog.steps), "title": title, "by": requester_id})
-        reached = await dm_many(notify_ids, embed=result_embed(result, prog, title, requester_id))
+        z = result.get("zip") or {}
+        store.record_backup({"time": time.time(), "ok": True, "size": z.get("size") or prog.uploaded,
+                             "steps": len(prog.steps), "title": title, "by": requester_id,
+                             "files": z.get("files"), "name": z.get("name"),
+                             "took": int(time.time() - prog.started)})
+        reached = await dm_many(notify_ids, embed=result_embed(result, prog, title, requester_id),
+                                view=result_view(result))
         if reached == 0:
             log.error("backup finished but nobody could be DMed")
             if ch_msg is not None:
@@ -401,6 +513,17 @@ async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_m
                                               "Enable DMs from server members and run `/backup` again.")
                 except discord.HTTPException:
                     pass
+    except Cancelled:
+        log.info("backup cancelled")
+        prog.done = True
+        await upd
+        prog.stage = "Cancelled"
+        await push("stop", f"🛑 {title} cancelled", discord.Color.orange())
+        await dm_many(notify_ids, content=f"🛑 {title} (started by <@{requester_id}>) was stopped. "
+                                          "Nothing was uploaded or left on the disk.",
+                      allowed_mentions=discord.AllowedMentions.none())
+        store.record_backup({"time": time.time(), "ok": False, "error": "stopped", "title": title,
+                             "by": requester_id})
     except Exception as e:
         log.exception("backup failed")
         prog.done = True
@@ -413,6 +536,7 @@ async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_m
                              "by": requester_id})
     finally:
         _running = False
+        _current = None
         await set_presence()
 
 
@@ -450,20 +574,53 @@ def scope_text(servers: bool, panel: bool) -> str:
 
 
 # ---------- /backup ----------
-@tree.command(name="backup", description="Back up every Wings server (one archive each) to Gofile - fast, in parallel")
-@app_commands.describe(servers="Back up every server on this Wings node, one archive per server (default: yes)",
-                       panel="Also back up the panel files + Wings config (+ database if configured) (default: yes)")
-async def backup(interaction: discord.Interaction, servers: bool = True, panel: bool = True):
+_server_cache: dict = {"t": 0.0, "list": []}
+
+
+async def cached_servers() -> list[dict]:
+    """Servers on this node (for the autocomplete). Cached for 30 s."""
+    if time.time() - _server_cache["t"] < 30 and _server_cache["list"]:
+        return _server_cache["list"]
+    try:
+        found, _ = await asyncio.wait_for(asyncio.to_thread(wings.discover_servers), timeout=2.5)
+    except Exception:
+        return _server_cache["list"]
+    _server_cache.update(t=time.time(), list=found)
+    return found
+
+
+@tree.command(name="backup", description="Back up every Wings server into ONE zip file and upload it to Gofile")
+@app_commands.describe(servers="Back up the servers on this Wings node (default: yes)",
+                       panel="Also back up the panel files + Wings config (+ database if configured). "
+                             "Default: yes (no when you pick one server)",
+                       only="Back up just ONE server (start typing its name)",
+                       mode="One zip file with everything (default) or the old way: one .tar.gz per server",
+                       level="How hard to compress: faster = bigger file")
+@app_commands.choices(
+    mode=[app_commands.Choice(name="📦 One ZIP file (recommended)", value="single"),
+          app_commands.Choice(name="🗂️ One .tar.gz per server (old way, split in parts)", value="per_server")],
+    level=[app_commands.Choice(name="⚡ No compression - fastest", value=0),
+           app_commands.Choice(name="🚀 Fast (default)", value=1),
+           app_commands.Choice(name="⚖️ Balanced", value=6),
+           app_commands.Choice(name="🗜️ Maximum - smallest file", value=9)])
+async def backup(interaction: discord.Interaction, servers: bool = True, panel: bool | None = None,
+                 only: str | None = None, mode: str | None = None, level: int | None = None):
     if not await require_admin(interaction):
         return
+    if panel is None:
+        panel = only is None
+    if only:
+        servers = True
     if not servers and not panel:
         await reply_embed(interaction, note_embed("Nothing selected", "Choose at least one: `servers` or `panel`.",
                                                   discord.Color.orange()))
         return
     await interaction.response.defer(ephemeral=True)
-    status = await start_backup_job(interaction.channel, interaction.user.id, servers, "Backup", panel)
+    status = await start_backup_job(interaction.channel, interaction.user.id, servers, "Backup", panel,
+                                    mode=mode, level=level, only=only)
     if status == "busy":
-        embed = note_embed("⏳ A backup is already running", "Please wait for it to finish.", discord.Color.orange())
+        embed = note_embed("⏳ A backup is already running", "Please wait for it to finish (or use `/cancel`).",
+                           discord.Color.orange())
     elif status == "nodm":
         embed = note_embed("❌ I can't DM you",
                            "Enable *Direct Messages* from server members in this server's privacy settings, "
@@ -471,12 +628,68 @@ async def backup(interaction: discord.Interaction, servers: bool = True, panel: 
     else:
         owners = [o for o in owner_ids() if o != interaction.user.id]
         extra = f" and **{len(owners)} owner(s)**" if owners else ""
+        eff_mode = mode or C.BACKUP_MODE
+        what = "📦 **one ZIP file**" if eff_mode == "single" else f"🗂️ one archive per server • {C.UPLOAD_PARALLEL} uploads at once"
         embed = note_embed(
             "🚀 Backup started",
-            f"**{scope_text(servers, panel)}** • {C.UPLOAD_PARALLEL} upload connections at once\n"
-            f"Live progress: this channel + your DMs.\nThe link and password will be DMed to you{extra}.",
+            f"**{scope_text(servers, panel)}**" + (f" • only `{only[:40]}`" if only else "") + f" • {what}\n"
+            f"Live progress: this channel + your DMs (with a 🛑 Stop button).\n"
+            f"The link and password will be DMed to you{extra}.",
             discord.Color.green())
     await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@backup.autocomplete("only")
+async def backup_only_autocomplete(interaction: discord.Interaction, current: str):
+    if not store.is_admin(interaction.user.id):
+        return []
+    q = current.lower().strip()
+    out = []
+    for srv in await cached_servers():
+        if q and q not in srv["name"].lower() and q not in srv["uuid"].lower():
+            continue
+        out.append(app_commands.Choice(name=f"{srv['name'][:70]} ({srv['uuid'][:8]})", value=srv["uuid"]))
+        if len(out) >= 25:
+            break
+    return out
+
+
+# ---------- /cancel ----------
+@tree.command(name="cancel", description="Stop the backup that is running right now")
+async def cancel_command(interaction: discord.Interaction):
+    if not await require_admin(interaction):
+        return
+    if _running and _current is not None:
+        _current.cancel.set()
+        await reply_embed(interaction, note_embed("🛑 Stopping the backup…",
+                                                  "It stops within a few seconds and cleans up after itself.",
+                                                  discord.Color.orange()))
+    else:
+        await reply_embed(interaction, note_embed("Nothing to stop", "No backup is running right now."))
+
+
+# ---------- /history ----------
+@tree.command(name="history", description="Show the last backups (who, when, how big)")
+async def history_command(interaction: discord.Interaction):
+    if not await require_admin(interaction):
+        return
+    items = store.history()[-10:][::-1]
+    if not items:
+        await reply_embed(interaction, note_embed("🗂️ Backup history", "No backups yet. Run `/backup`."))
+        return
+    lines = []
+    for h in items:
+        who = f" • <@{h['by']}>" if h.get("by") else ""
+        if h.get("ok"):
+            extra = f" • {h['files']:,} files" if h.get("files") else ""
+            took = f" • {fmt_dur(h['took'])}" if h.get("took") else ""
+            lines.append(f"✅ <t:{int(h['time'])}:f> (<t:{int(h['time'])}:R>) • **{human(h.get('size', 0))}**"
+                         f"{extra}{took} • {h.get('title', 'Backup')}{who}")
+        else:
+            lines.append(f"❌ <t:{int(h['time'])}:f> • {str(h.get('error', 'failed'))[:80]}{who}")
+    embed = discord.Embed(title="🗂️ Backup history", description="\n".join(lines)[:4000], color=discord.Color.blurple())
+    embed.set_footer(text="Links and passwords are never stored - they were only sent by DM.")
+    await reply_embed(interaction, embed, allowed_mentions=discord.AllowedMentions.none())
 
 
 # ---------- /servers ----------
@@ -623,7 +836,12 @@ async def status_command(interaction: discord.Interaction):
     embed.add_field(name="🎮 Wings servers",
                     value=f"{len(found)} found • names {'✅ from Wings' if api_ok else '⚠️ API not reachable'}",
                     inline=True)
-    embed.add_field(name="⚡ Speed", value=f"{C.BACKUP_PARALLEL} compressing • {C.UPLOAD_PARALLEL} uploads • {C.BACKUP_PART_MB} MB parts", inline=True)
+    if C.BACKUP_MODE == "single":
+        embed.add_field(name="📦 Mode", value=f"One ZIP • level {C.BACKUP_LEVEL}"
+                        f"{' • SHA-256' if C.BACKUP_CHECKSUM else ''}", inline=True)
+    else:
+        embed.add_field(name="⚡ Mode", value=f"Per server • {C.BACKUP_PARALLEL} compressing • {C.UPLOAD_PARALLEL} uploads "
+                                             f"• {C.BACKUP_PART_MB} MB parts", inline=True)
     if du:
         embed.add_field(name="💾 Disk (/)", value=f"{human(du.used)} used of {human(du.total)} "
                                                   f"({human(du.free)} free)", inline=False)
@@ -805,9 +1023,9 @@ tree.add_command(migrate_group)
 # ---------- /help (interactive) ----------
 HELP_TOPICS = [
     ("home", "🏠", "Overview", "What this bot does"),
-    ("backup", "📦", "Backups", "/backup - fast, one archive per server"),
+    ("backup", "📦", "Backups", "/backup - everything in ONE zip file"),
     ("schedule", "⏰", "Auto backups", "/schedule - backup every N hours"),
-    ("info", "🖥️", "Servers & status", "/servers and /status"),
+    ("info", "🖥️", "Servers, status & history", "/servers, /status, /history, /cancel"),
     ("admin", "🛡️", "Admins & access", "Who can do what"),
     ("migrate", "🚚", "VPS migration", "Copy this VPS to another one"),
     ("tips", "💡", "Tips & safety", "Good to know"),
@@ -821,16 +1039,18 @@ def help_page(key: str, level: str) -> discord.Embed:
     if key == "backup":
         e.title = "📦 Backups"
         e.description = (
-            "`/backup` — backs up **every server on this Wings node**, each in its **own archive named after "
-            "the server**, plus the panel files + Wings config.\n\n"
+            "`/backup` — puts **everything into ONE zip file**: every server on this Wings node, the panel files, "
+            "the Wings config (and the database if you set it up). You download one file and unzip it — done.\n\n"
             "**Options**\n"
-            "`servers:False` — panel only\n"
-            "`panel:False` — servers only (no panel or database needed)\n\n"
+            "`only:<server>` — back up just one server (type its name)\n"
+            "`servers:False` — panel only • `panel:False` — servers only\n"
+            "`level:` — ⚡ no compression (fastest) … 🗜️ maximum (smallest)\n"
+            "`mode:` — One ZIP (default) or the old *one .tar.gz per server*\n\n"
             "**How it works**\n"
-            f"⚡ Archives are cut into **{C.BACKUP_PART_MB} MB parts** that upload while the rest is still compressing, over **{C.UPLOAD_PARALLEL} connections** at once\n"
-            "🗜️ Multi-core compression (pigz) when installed\n"
-            "📁 One password-protected Gofile folder with an **index file** (server name → archive)\n"
-            "🎞️ Live animated progress in the channel (names hidden) and in your DMs\n\n"
+            "🗜️ Files are streamed into the zip (permissions, empty folders and symlinks are kept)\n"
+            "🧪 The zip is checked and gets a **SHA-256** checksum\n"
+            "📁 Uploaded to one password-protected Gofile folder with an **index file**\n"
+            "🎞️ Live animated progress in the channel (names hidden) and in your DMs — with a 🛑 **Stop** button\n\n"
             "**Who gets the link + password?** The admin who started it **and every owner**, by DM.")
     elif key == "schedule":
         e.title = "⏰ Auto backups"
@@ -847,14 +1067,16 @@ def help_page(key: str, level: str) -> discord.Embed:
         e.description = (
             "`/servers` — lists the servers found on this node (name, state, UUID). Use it to check that the "
             "names are detected.\n"
-            "`/status` — uptime, disk, Wings servers, speed settings, schedule and the last backup (with who "
-            "started it).\n\n"
-            "Both are for **admins**.")
+            "`/status` — uptime, disk, Wings servers, mode, schedule and the last backup (with who "
+            "started it).\n"
+            "`/history` — the last 10 backups: when, how big, how long, who.\n"
+            "`/cancel` — stop the running backup (same as the 🛑 button).\n\n"
+            "All of these are for **admins**.")
     elif key == "admin":
         e.title = "🛡️ Admins & access"
         e.description = (
             "**👑 Owners** (IDs in `.env`) — everything, including `/admin add`, `/admin remove` and `/migrate`\n"
-            "**🛡️ Admins** — `/backup`, `/schedule`, `/servers`, `/status`, `/admin list`\n"
+            "**🛡️ Admins** — `/backup`, `/cancel`, `/schedule`, `/servers`, `/status`, `/history`, `/admin list`\n"
             "**👤 Members** — `/help`\n\n"
             "`/admin add @user` • `/admin remove @user` (owners) • `/admin list`\n\n"
             "When an admin runs a backup, the details go to **their DM and to every owner's DM**, so owners "
@@ -876,16 +1098,19 @@ def help_page(key: str, level: str) -> discord.Embed:
             "🔓 Keep **Direct Messages** open — links and passwords are only sent by DM.\n"
             "🔐 Backups contain secrets (panel `.env`, Wings token). Keep the link and password private.\n"
             "💾 Set `BACKUP_TMP_DIR` to a folder with free space for your biggest server.\n"
-            "⚡ Tune speed with `UPLOAD_PARALLEL`, `BACKUP_PARALLEL`, `BACKUP_PART_MB` and `BACKUP_LEVEL` (1 = fastest).\n"
+            "⚡ Faster zips: `BACKUP_LEVEL=0` (no compression). Smaller zips: `BACKUP_LEVEL=6`.\n"
+            "🧹 `BACKUP_EXCLUDE=*.log,cache,node_modules` leaves junk out of the zip.\n"
+            "🧪 Check your download: compare its SHA-256 with the `.sha256` file in the Gofile folder.\n"
             "🟥 The bot stays on **Do Not Disturb** — that's normal.\n"
             "🗄️ The panel database is optional; server backups never need it.")
     else:
         e.title = "✨ VPS Backup Bot"
         e.description = (
-            "Backs up every **Wings server** (one archive per server), the panel and Wings config to a "
-            "password-protected **Gofile** folder — fast, in parallel, with live animated progress.\n\n"
+            "Backs up every **Wings server**, the panel and Wings config into **one zip file** and uploads it "
+            "to a password-protected **Gofile** folder — with live animated progress and a Stop button.\n\n"
             "**Quick start**\n"
-            "▫️ `/backup` — back everything up now\n"
+            "▫️ `/backup` — back everything up now (one zip)\n"
+            "▫️ `/backup only:<server>` — just one server\n"
             "▫️ `/schedule set hours:3` — do it automatically\n"
             "▫️ `/servers` — see what the bot found\n\n"
             "👇 **Pick a topic from the menu below.**")

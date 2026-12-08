@@ -120,6 +120,22 @@ set_guild() {
   systemctl restart "$SERVICE" && echo "Saved and bot restarted. Commands will sync in a few seconds."
 }
 
+set_mode() {
+  need_installed || return
+  current="$(grep -E '^BACKUP_MODE=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d "'\"")"
+  echo "single     = ONE zip file with everything (recommended)"
+  echo "per_server = one .tar.gz per server, split into parts (old way)"
+  echo "Current value: ${current:-single}"
+  read -rp "New mode (single / per_server): " m
+  case "$m" in single|per_server) ;; *) echo "Please type single or per_server."; return ;; esac
+  if grep -q '^BACKUP_MODE=' "$APP_DIR/.env"; then
+    sed -i "s|^BACKUP_MODE=.*|BACKUP_MODE='$m'|" "$APP_DIR/.env"
+  else
+    echo "BACKUP_MODE='$m'" >> "$APP_DIR/.env"
+  fi
+  systemctl restart "$SERVICE" && echo "Saved and bot restarted."
+}
+
 update_bot() {
   need_installed || return
   if [ ! -d "$APP_DIR/.git" ]; then
@@ -174,6 +190,7 @@ while true; do
   echo "  9) Set server (guild) ID - instant commands"
   echo " 10) Update from GitHub"
   echo " 11) Uninstall"
+  echo " 12) Backup mode (one zip / per server)"
   echo "  0) Exit"
   echo "=========================================="
   read -rp "Choose an option: " choice
@@ -190,6 +207,7 @@ while true; do
     9) set_guild; pause ;;
     10) update_bot; pause ;;
     11) uninstall_bot; pause ;;
+    12) set_mode; pause ;;
     0) exit 0 ;;
     *) echo "Invalid option."; sleep 1 ;;
   esac

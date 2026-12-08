@@ -12,7 +12,7 @@ class Store:
         self.path = Path(path)
         self.owners = set(owners)
         self._lock = threading.Lock()
-        self.data = {"admins": [], "schedule": None, "last_backup": None}
+        self.data = {"admins": [], "schedule": None, "last_backup": None, "history": []}
         if self.path.exists():
             try:
                 loaded = json.loads(self.path.read_text())
@@ -99,4 +99,10 @@ class Store:
     # ---- last backup ----
     def record_backup(self, info: dict) -> None:
         self.data["last_backup"] = info
+        hist = self.data.setdefault("history", [])
+        hist.append(info)              # never holds links or passwords - only who/when/how big
+        del hist[:-20]                 # keep the last 20 runs
         self.save()
+
+    def history(self) -> list[dict]:
+        return list(self.data.get("history") or [])

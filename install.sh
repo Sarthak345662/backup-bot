@@ -123,10 +123,15 @@ ask DB_HOST "Database host" "$d_host"
 ask DB_NAME "Database name" "$d_name"
 ask DB_USER "Database user" "$d_user"
 ask DB_PASS "Database password (optional)" "$d_pass" 1
-ask BACKUP_PARALLEL "How many archives to compress at the same time (1-16; about 1 per 2 CPU cores)" "4"
-ask UPLOAD_PARALLEL "How many upload connections at the same time (1-32; more = faster until your line is full)" "8"
-ask BACKUP_PART_MB "Size of each upload part in MB (32-4096; smaller = more parallel, needs less temp disk)" "256"
-ask BACKUP_TMP_DIR "Temp folder for archives (needs free space for your biggest server; Enter = system /tmp)" ""
+echo
+echo "Backup style:  single = ONE zip file with everything (recommended)   |   per_server = one .tar.gz per server"
+ask BACKUP_MODE "Backup mode (single / per_server)" "single"
+ask BACKUP_LEVEL "Compression (0 = none/fastest, 1 = fast, 6 = balanced, 9 = smallest)" "1"
+ask BACKUP_EXCLUDE "Leave these out of the zip (comma separated patterns, e.g. *.log,cache; optional)" ""
+ask BACKUP_TMP_DIR "Temp folder where the zip is built (needs free space for your whole backup; Enter = system /tmp)" ""
+ask BACKUP_PARALLEL "per_server mode only: archives compressed at the same time (1-16)" "4"
+ask UPLOAD_PARALLEL "per_server mode only: upload connections at the same time (1-32)" "8"
+ask BACKUP_PART_MB "per_server mode only: size of each upload part in MB (32-4096)" "256"
 
 # ---------- write .env ----------
 umask 077
@@ -148,7 +153,10 @@ umask 077
   echo "BACKUP_PARALLEL=$(quote "$BACKUP_PARALLEL")"
   echo "UPLOAD_PARALLEL=$(quote "$UPLOAD_PARALLEL")"
   echo "BACKUP_PART_MB=$(quote "$BACKUP_PART_MB")"
-  echo "BACKUP_LEVEL='1'"
+  echo "BACKUP_MODE=$(quote "$BACKUP_MODE")"
+  echo "BACKUP_LEVEL=$(quote "$BACKUP_LEVEL")"
+  echo "BACKUP_EXCLUDE=$(quote "$BACKUP_EXCLUDE")"
+  echo "BACKUP_CHECKSUM='true'"
 } > .env
 chmod 600 .env
 echo

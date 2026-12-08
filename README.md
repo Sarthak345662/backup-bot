@@ -1,6 +1,39 @@
 # VPS Backup Bot
 
-Discord bot that backs up **every server running on your Wings node - one separate archive per server, named after the server** - to **Gofile** (one password-protected folder). It does **not need the panel database**. Optionally it also backs up the **Pterodactyl panel** files, the **Wings config** and extra VPS paths. It shows a **live progress bar** (in the channel and in your DMs), runs **scheduled backups**, and can **copy a whole VPS to 1-2 other VPSes**.
+Discord bot that backs up **every server on your Wings node + the panel + the Wings config into ONE zip file** and uploads it to a password-protected **Gofile** folder. No panel database needed.
+
+## What's new (v2)
+
+- **ONE zip, no parts.** `/backup` now makes a single `<host>-backup-<time>.zip` that contains everything: `servers/<name>-<id>/`, `panel/`, `wings-config/`, `extra/`, `database/`, an index (`00-BACKUP-INDEX.txt`) and restore notes (`_info/`). Permissions, empty folders and symlinks are kept. Files bigger than 4 GB work (zip64).
+- **Safe & checked:** the finished zip is self-checked and gets a **SHA-256** (`.sha256` file next to it in the Gofile folder).
+- **Animated progress:** step bar `Scan ▸ Zip ▸ Verify ▸ Upload ▸ Lock`, moving bar + equalizer, speed, ETA, files counter, rotating tips, and a red **🛑 Stop** button (also `/cancel`).
+- **New options:** `/backup only:<server>` (autocomplete), `level:` (no compression … maximum), `mode:` (One ZIP / old per-server .tar.gz).
+- **New commands:** `/history` (last 10 backups), `/cancel`.
+- **`BACKUP_EXCLUDE`** (`*.log,cache,node_modules`) leaves junk out of the zip.
+- **Fix:** error `403 Forbidden (50001) Missing Access` while syncing commands no longer crashes the bot - it logs what to check and falls back to global commands.
+
+### Restore from the zip
+
+```bash
+unzip backup.zip -d /tmp/restore                     # everything
+# ONE server (exact commands are in _info/<server>.txt inside the zip):
+cp -a /tmp/restore/backup-*/servers/<name>-<id>/. /var/lib/pterodactyl/volumes/<uuid>/
+chown -R pterodactyl:pterodactyl /var/lib/pterodactyl/volumes/<uuid>
+```
+
+### Single-zip notes
+
+- The zip is **built on the VPS disk first** (`BACKUP_TMP_DIR`, default `/tmp`) and uploaded afterwards, so you need free space roughly equal to the *compressed* size. The bot checks this and stops with a clear message instead of filling the disk. It is deleted right after the upload.
+- One zip = one upload connection. If you prefer maximum upload speed for huge nodes, use `mode:One .tar.gz per server` (the old parallel, split-in-parts mode below).
+- Speed tips: `BACKUP_LEVEL=0` (no compression) is the fastest; `6` gives smaller files. Already-compressed files (`.jar .zip .png .mp4 ...`) are stored as-is automatically.
+
+New `.env` keys: `BACKUP_MODE` (`single`|`per_server`), `BACKUP_LEVEL` (0-9), `BACKUP_CHECKSUM` (`true`|`false`), `BACKUP_EXCLUDE`.
+
+---
+
+## Old per-server mode (`BACKUP_MODE=per_server`)
+
+Backs up **every server running on your Wings node - one separate archive per server, named after the server** - to **Gofile** (one password-protected folder). It does **not need the panel database**. Optionally it also backs up the **Pterodactyl panel** files, the **Wings config** and extra VPS paths. It shows a **live progress bar** (in the channel and in your DMs), runs **scheduled backups**, and can **copy a whole VPS to 1-2 other VPSes**.
 
 ## How the Wings server backup works
 
@@ -58,13 +91,15 @@ To update later: menu → **10) Update from GitHub**.
 
 | Command | Who | What |
 |---|---|---|
-| `/backup` | admins | Every Wings server (one archive each) + panel, live progress bar |
+| `/backup` | admins | Everything in ONE zip (all servers + panel), live progress + 🛑 Stop. Options: `only`, `level`, `mode` |
 | `/backup panel:False` | admins | Servers only - no panel or database needed |
 | `/backup servers:False` | admins | Panel only |
 | `/servers` | admins | Show the servers found on this node (name, state, UUID) |
 | `/schedule set hours:2` | admins | Automatic backup every N hours (0.5 - 168); also takes `servers` / `panel` |
 | `/schedule off` / `/schedule status` | admins | Turn off / show the schedule |
 | `/status` | admins | Uptime, disk, schedule, last backup |
+| `/history` | admins | Last 10 backups (when, size, who) |
+| `/cancel` | admins | Stop the running backup |
 | `/admin add` / `/admin remove` / `/admin list` | owners (list: admins) | Manage admins |
 | `/migrate start` | owners | Copy this VPS's data to 1-2 other VPSes |
 | `/migrate status` / `/migrate cancel` | owners | Progress / close the session |
