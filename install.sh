@@ -124,8 +124,8 @@ ask DB_NAME "Database name" "$d_name"
 ask DB_USER "Database user" "$d_user"
 ask DB_PASS "Database password (optional)" "$d_pass" 1
 echo
-echo "Backup style:  single = ONE zip file with everything (recommended)   |   per_server = one .tar.gz per server"
-ask BACKUP_MODE "Backup mode (single / per_server)" "single"
+echo "Backup style:  servers = one zip PER SERVER (recommended) | single = ONE zip with everything | per_server = old .tar.gz parts"
+ask BACKUP_MODE "Backup mode (servers / single / per_server)" "servers"
 ask BACKUP_LEVEL "Compression (0 = none/fastest, 1 = fast, 6 = balanced, 9 = smallest)" "1"
 ask BACKUP_EXCLUDE "Leave these out of the zip (comma separated patterns, e.g. *.log,cache; optional)" ""
 ask BACKUP_TMP_DIR "Temp folder where the zip is built (needs free space for your whole backup; Enter = system /tmp)" ""

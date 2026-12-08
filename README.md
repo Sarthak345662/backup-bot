@@ -4,7 +4,7 @@ Discord bot that backs up **every server on your Wings node + the panel + the Wi
 
 ## What's new (v2)
 
-- **ONE zip, no parts.** `/backup` now makes a single `<host>-backup-<time>.zip` that contains everything: `servers/<name>-<id>/`, `panel/`, `wings-config/`, `extra/`, `database/`, an index (`00-BACKUP-INDEX.txt`) and restore notes (`_info/`). Permissions, empty folders and symlinks are kept. Files bigger than 4 GB work (zip64).
+- **One complete zip per server, no parts (default, `BACKUP_MODE=servers`).** Every server becomes its own `<server>-<id>-<time>.zip` (+ `panel-<host>-<time>.zip`), all in the same Gofile folder, each zip built → checked → uploaded → deleted before the next one, so the disk only holds ONE server's zip at a time. `mode:ONE zip with everything` (`BACKUP_MODE=single`) puts all servers together in a single `<host>-backup-<time>.zip`; it contains everything: `servers/<name>-<id>/`, `panel/`, `wings-config/`, `extra/`, `database/`, an index (`00-BACKUP-INDEX.txt`) and restore notes (`_info/`). Permissions, empty folders and symlinks are kept. Files bigger than 4 GB work (zip64).
 - **Safe & checked:** the finished zip is self-checked and gets a **SHA-256** (`.sha256` file next to it in the Gofile folder).
 - **Animated progress:** step bar `Scan ▸ Zip ▸ Verify ▸ Upload ▸ Lock`, moving bar + equalizer, speed, ETA, files counter, rotating tips, and a red **🛑 Stop** button (also `/cancel`).
 - **New options:** `/backup only:<server>` (autocomplete), `level:` (no compression … maximum), `mode:` (One ZIP / old per-server .tar.gz).
@@ -27,7 +27,7 @@ chown -R pterodactyl:pterodactyl /var/lib/pterodactyl/volumes/<uuid>
 - One zip = one upload connection. If you prefer maximum upload speed for huge nodes, use `mode:One .tar.gz per server` (the old parallel, split-in-parts mode below).
 - Speed tips: `BACKUP_LEVEL=0` (no compression) is the fastest; `6` gives smaller files. Already-compressed files (`.jar .zip .png .mp4 ...`) are stored as-is automatically.
 
-New `.env` keys: `BACKUP_MODE` (`single`|`per_server`), `BACKUP_LEVEL` (0-9), `BACKUP_CHECKSUM` (`true`|`false`), `BACKUP_EXCLUDE`.
+New `.env` keys: `BACKUP_MODE` (`servers`|`single`|`per_server`), `BACKUP_LEVEL` (0-9), `BACKUP_CHECKSUM` (`true`|`false`), `BACKUP_EXCLUDE`.
 
 ---
 

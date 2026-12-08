@@ -67,6 +67,8 @@ class Progress:
         self.src_read = 0             # source bytes read so far
         self.zip_bytes = 0            # size of the zip so far
         self.files = 0
+        self.items_total = 0          # "one zip per server" mode: how many zips, and how many are finished
+        self.items_done = 0
         self.rate = 0.0               # smoothed bytes/s of the current phase
         self._rate_t = 0.0
         self._rate_b = 0.0
@@ -93,6 +95,12 @@ class Progress:
     def percent(self) -> float:
         if self.complete:
             return 1.0
+        if self.single and self.items_total:
+            if self.phase == "lock":
+                return 0.99
+            f = max(0.0, min(1.0, self.phase_frac))
+            inner = {"zip": 0.6 * f, "verify": 0.6 + 0.05 * f, "upload": 0.65 + 0.35 * f}.get(self.phase, 0.0)
+            return min(0.99, 0.01 + 0.98 * (self.items_done + inner) / self.items_total)
         if self.single:
             base, span = _PHASE_BASE.get(self.phase, (0.0, 0.0))
             return min(0.995, base + span * max(0.0, min(1.0, self.phase_frac)))
@@ -555,8 +563,11 @@ def filter_servers(servers: list[dict], only: str | None, notes: list[str]) -> l
 
 def run_backup(include_servers: bool, prog: Progress, include_panel: bool = True, mode: str | None = None,
                level: int | None = None, only: str | None = None) -> dict:
-    """Entry point used by the bot. mode: "single" (ONE zip, default) or "per_server" (old .tar.gz parts)."""
+    """Entry point used by the bot. mode: "servers" (one zip PER SERVER, default), "single" (ONE zip with
+    everything) or "per_server" (old .tar.gz parts)."""
     mode = mode or C.BACKUP_MODE
+    if mode == "servers":
+        return run_server_zips(include_servers, prog, include_panel, level, only)
     if mode == "single":
         return run_single(include_servers, prog, include_panel, level, only)
     _LEVEL_OVERRIDE["v"] = level or None
@@ -1347,3 +1358,297 @@ def run_single(include_servers: bool, prog: Progress, include_panel: bool = True
         raise
     finally:
         shutil.rmtree(workdir, ignore_errors=True)      # never leave backups on disk
+
+
+# =====================================================================================================
+#  ONE ZIP PER SERVER (default): every server gets its own complete .zip (no parts), all in one Gofile folder.
+#  Each zip is built, checked, uploaded and DELETED before the next one starts -> the disk only ever holds
+#  the zip of ONE server.
+# =====================================================================================================
+def _zip_file_name(srv: dict | None, host: str, stamp: str) -> str:
+    return f"panel-{host}-{stamp}.zip" if srv is None else f"{_srv_dir(srv)}-{stamp}.zip"
+
+
+def run_server_zips(include_servers: bool, prog: Progress, include_panel: bool = True, level: int | None = None,
+                    only: str | None = None) -> dict:
+    if not include_servers and not include_panel:
+        raise ValueError("Nothing selected: enable servers and/or panel.")
+    level = C.BACKUP_LEVEL if level is None else level
+    if C.BACKUP_TMP_DIR:
+        os.makedirs(C.BACKUP_TMP_DIR, exist_ok=True)
+    workdir = Path(tempfile.mkdtemp(prefix="vpsbackup-", dir=C.BACKUP_TMP_DIR))
+    now = dt.datetime.now()
+    stamp = now.strftime("%Y%m%d-%H%M%S")
+    pretty_stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    host = safe_name(socket.gethostname())
+    notes: list[str] = []
+    prog.single = True
+    prog.set_phase("scan", "Finding the servers on this Wings node...")
+    writer: ZipWriter | None = None
+    try:
+        servers: list[dict] = []
+        if include_servers:
+            servers, found_notes = wings.discover_servers()
+            notes += found_notes
+            if not servers:
+                notes.append("No servers were found on this node")
+            servers = filter_servers(servers, only, notes)
+
+        prog.steps = []
+        if include_panel:
+            prog.steps.append({"name": "Panel + Wings config", "status": "pending", "kind": "panel",
+                               "fraction": 0.0, "sent": 0})
+        for srv in servers:
+            prog.steps.append({"name": srv["name"], "status": "pending", "kind": "server", "srv": srv,
+                               "fraction": 0.0, "sent": 0})
+        if not prog.steps:
+            raise RuntimeError("Nothing to back up. " + "; ".join(notes))
+        prog.items_total = len(prog.steps)
+
+        prog.stage = "Measuring sizes..."
+        panel_paths = [p for p in (C.PANEL_DIR, C.WINGS_CONFIG_DIR, *C.EXTRA_PATHS) if os.path.exists(p)]
+        sizes = measure_sizes([s_["path"] for s_ in servers] + panel_paths, budget=10.0)
+        biggest = max([sizes.get(s_["path"], 0) for s_ in servers] + [sum(sizes.get(p, 0) for p in panel_paths)] or [0])
+        try:
+            free = shutil.disk_usage(workdir).free
+        except OSError:
+            free = None
+        if free is not None:
+            if free < 1 * 2**30:
+                raise RuntimeError(f"Only {human(free)} free in {workdir.parent}. Each zip is written there first - "
+                                   "set BACKUP_TMP_DIR to a folder with more free space.")
+            if biggest and free < biggest * 0.4:
+                notes.append(f"Free disk space ({human(free)}) is small for your biggest server ({human(biggest)}) - "
+                             "if its zip does not fit, the backup stops with a clear message")
+
+        gf = GofileTarget()
+        prog.stage = "Creating the Gofile folder..."
+        gf.prepare(workdir, stamp, pretty_stamp, notes)
+
+        rows: list[dict] = [{"name": s_["name"], "uuid": s_["uuid"], "state": s_["state"], "status": "FAILED"}
+                            for s_ in servers]
+        row_of = {st["srv"]["uuid"]: r for st, r in
+                  zip([s_ for s_ in prog.steps if s_["kind"] == "server"], rows)}
+        zips: list[dict] = []
+        total_src = total_zip = total_files = 0
+
+        for st in prog.steps:
+            if prog.cancel.is_set():
+                raise Cancelled("cancelled")
+            is_panel = st["kind"] == "panel"
+            srv = None if is_panel else st["srv"]
+            row = None if is_panel else row_of[srv["uuid"]]
+            size_known = (sum(sizes.get(p, 0) for p in panel_paths) if is_panel else sizes.get(srv["path"], 0))
+            zip_name = _zip_file_name(srv, host, stamp)
+            zip_path = workdir / zip_name
+            n = prog.steps.index(st) + 1
+            st["status"], st["phase"] = "active", "zip"
+            prog.set_phase("zip", f"[{n}/{len(prog.steps)}] Zipping {'the panel' if is_panel else st['name'][:40]}...")
+            prog.src_total, prog.src_read, prog.zip_bytes, prog.up_sent = size_known, 0, 0, 0
+            try:
+                def refresh() -> None:
+                    st["fraction"] = prog.phase_frac = min(0.99, writer.read / size_known) if size_known else \
+                        min(0.9, writer.read / (writer.read + 256 * 2**20))      # type: ignore[union-attr]
+
+                writer = ZipWriter(zip_path, level, prog, hook=refresh)
+                top = "panel" if is_panel else safe_name(srv["name"])
+                skipped_before = writer.skipped
+                if is_panel:
+                    if C.DB_ENABLED:
+                        st["phase"] = "database"
+                        db_dump = workdir / "panel-database.sql"
+                        try:
+                            dump_database(db_dump)
+                            writer.add_file(str(db_dump), "database/panel-database.sql")
+                        except (Cancelled, RuntimeError):
+                            raise
+                        except Exception as e:
+                            detail = getattr(e, "stderr", b"") or b""
+                            notes.append("Panel database skipped (dump failed: "
+                                         f"{(detail.decode(errors='replace') or str(e))[:100].strip()})")
+                        finally:
+                            db_dump.unlink(missing_ok=True)
+                        st["phase"] = "zip"
+                    wanted = [(C.PANEL_DIR, "panel"), (C.WINGS_CONFIG_DIR, "wings-config"),
+                              *[(p, f"extra/{Path(p).name}") for p in C.EXTRA_PATHS]]
+                    missing = [a for p, a in wanted[:2] if not os.path.exists(p)]
+                    if missing:
+                        notes.append("Not found, skipped: " + ", ".join(missing))
+                    found = [(p, a) for p, a in wanted if os.path.exists(p)]
+                    if not found and not C.DB_ENABLED:
+                        writer.zf.close()
+                        zip_path.unlink(missing_ok=True)
+                        st["status"], st["note"] = "skipped", "no panel files found"
+                        prog.items_done += 1
+                        continue
+                    for p, a in found:
+                        writer.add_tree(p, a)
+                else:
+                    if not Path(srv["path"]).exists():
+                        writer.zf.close()
+                        zip_path.unlink(missing_ok=True)
+                        st["status"], st["note"] = "skipped", "folder missing"
+                        row.update(status="SKIPPED", note="folder missing")
+                        prog.items_done += 1
+                        continue
+                    writer.add_text(f"{top}-BACKUP-INFO.txt", _server_zip_info(srv, pretty_stamp, zip_name, top))
+                    writer.add_tree(srv["path"], top)
+                src_bytes, n_files = writer.read, writer.files
+                skipped = writer.skipped - skipped_before
+                if skipped:
+                    notes.append(f"{st['name'][:30]}: {skipped} file(s) changed/locked while running and were "
+                                 "skipped, e.g. " + "; ".join(writer.skip_notes[:1]))
+                entries = writer.close()
+                zsize = zip_path.stat().st_size
+                prog.zip_bytes = zsize
+
+                # verify (+ checksum)
+                prog.set_phase("verify", f"[{n}/{len(prog.steps)}] Checking the zip...")
+                st["phase"] = "verify"
+                with zipfile.ZipFile(zip_path) as z:
+                    if len(z.infolist()) != entries:
+                        raise RuntimeError("zip self-check failed (entry count differs)")
+                sha = _sha256(zip_path, prog) if C.BACKUP_CHECKSUM else None
+
+                # upload this zip (whole file, one piece), then delete it
+                prog.set_phase("upload", f"[{n}/{len(prog.steps)}] Uploading {human(zsize)}...")
+                st["phase"] = "upload"
+
+                def on_frac(f: float, zsize=zsize) -> None:
+                    if prog.cancel.is_set():
+                        raise Cancelled("cancelled")
+                    if prog.first_upload is None:
+                        prog.first_upload = time.time()
+                    prog.up_sent = int(zsize * f)
+                    prog.phase_frac = f
+                    st["fraction"] = f
+                    prog.note_bytes(zsize * f)
+
+                for attempt in range(3):
+                    try:
+                        prog.up_sent, prog.phase_frac = 0, 0.0
+                        gf.upload(zip_path, on_frac, read_timeout=3600)
+                        break
+                    except Cancelled:
+                        raise
+                    except Exception:
+                        if attempt == 2:
+                            raise
+                        prog.stage = f"Upload failed - trying again ({attempt + 2}/3)..."
+                        time.sleep(5 * (attempt + 1))
+                prog.uploaded += zsize
+                prog.up_sent = 0
+                zip_path.unlink(missing_ok=True)
+                if sha:
+                    try:
+                        (workdir / f"{zip_name}.sha256").write_text(f"{sha}  {zip_name}\n")
+                        gf.upload(workdir / f"{zip_name}.sha256")
+                    except Exception as e:
+                        notes.append(f"Checksum file not uploaded ({str(e)[:60]})")
+                total_src += src_bytes
+                total_zip += zsize
+                total_files += n_files
+                zips.append({"name": zip_name, "size": zsize, "files": n_files, "sha256": sha,
+                             "server": "panel" if is_panel else st["name"]})
+                if row is not None:
+                    row.update(status="OK", archive=zip_name, size=src_bytes, zip_size=zsize)
+                    if skipped:
+                        row["note"] = f"{skipped} file(s) could not be read and were skipped"
+                st["fraction"], st["status"] = 1.0, "done"
+            except (Cancelled, RuntimeError):
+                raise
+            except Exception as e:      # one broken server must never stop the others
+                st["status"], st["note"] = "failed", str(e)[:150]
+                if row is not None:
+                    row.update(status="FAILED", note=str(e)[:150])
+                try:
+                    if writer is not None:
+                        writer.zf.close()
+                except Exception:
+                    pass
+                zip_path.unlink(missing_ok=True)
+            prog.items_done += 1
+
+        if not zips:
+            raise RuntimeError("Nothing could be backed up. " +
+                               "; ".join(f"{s_['name']}: {s_.get('note', '')}" for s_ in prog.steps[:3]))
+
+        try:
+            index = workdir / INDEX_NAME
+            index.write_text(_zips_index(pretty_stamp, host, rows, zips, notes))
+            gf.upload(index)
+        except Exception as e:
+            notes.append(f"Index file not uploaded ({str(e)[:80]})")
+
+        prog.set_phase("lock", "Locking the Gofile folder with a password...")
+        password: str | None = secrets.token_urlsafe(12)
+        try:
+            set_password(gf.folder, gf.token, password)
+        except Exception as e:
+            notes.append(f"Could not set a password ({str(e)[:80]}) - ANYONE with the link can download it")
+            password = None
+        prog.complete = True
+        prog.stage = "All done!"
+        ratio = (1 - total_zip / total_src) * 100 if total_src else 0.0
+        return {"link": gf.link, "password": password, "notes": notes, "rows": rows, "zips": zips,
+                "zip": {"name": f"{len(zips)} zip file(s)", "size": total_zip, "src": total_src,
+                        "files": total_files, "sha256": None, "saved_pct": max(0.0, ratio), "level": level}}
+    except BaseException:
+        if writer is not None:
+            try:
+                writer.zf.close()
+            except Exception:
+                pass
+        raise
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _server_zip_info(srv: dict, stamp: str, zip_name: str, top: str) -> str:
+    return (
+        "SERVER BACKUP INFO\n"
+        "==================\n"
+        f"Server name : {srv['name']}\n"
+        f"Server UUID : {srv['uuid']}\n"
+        f"State       : {srv['state']}\n"
+        f"Original dir: {srv['path']}\n"
+        f"Backup time : {stamp}\n"
+        f"Zip file    : {zip_name}\n\n"
+        "The folder inside this zip holds all files of the server.\n"
+        "To restore (stop the server first):\n"
+        f"  unzip -q {zip_name} -d /tmp/restore\n"
+        f"  mkdir -p {srv['path']}\n"
+        f"  cp -a /tmp/restore/{top}/. {srv['path']}/\n"
+        f"  chown -R pterodactyl:pterodactyl {srv['path']}\n"
+    )
+
+
+def _zips_index(stamp: str, host: str, rows: list[dict], zips: list[dict], notes: list[str]) -> str:
+    ok = sum(1 for r in rows if r["status"] == "OK")
+    lines = [
+        "BACKUP INDEX - which zip belongs to which server",
+        "================================================",
+        f"Backup time : {stamp}",
+        f"Host        : {host}",
+        f"Servers     : {ok} of {len(rows)} backed up",
+        "Every server has its OWN complete .zip (no parts). Download only the ones you need and unzip them.",
+        "Restore notes are inside every zip (<server>-BACKUP-INFO.txt). After copying files back run:",
+        "  chown -R pterodactyl:pterodactyl <server folder>",
+        "",
+    ]
+    for i, r in enumerate(rows, 1):
+        lines += [
+            f"{i}. {r['name']}",
+            f"   UUID  : {r['uuid']}",
+            f"   State : {r['state']}",
+            f"   Zip   : {r.get('archive') or '-'}",
+            f"   Size  : {human(r['zip_size']) if r.get('zip_size') else '-'} zipped ({human(r['size']) if r.get('size') else '-'} of data)",
+            f"   Status: {r['status']}" + (f" ({r['note']})" if r.get("note") else ""),
+            "",
+        ]
+    extra = [z for z in zips if z["server"] == "panel"]
+    if extra:
+        lines += [f"Panel zip: {extra[0]['name']} ({human(extra[0]['size'])})", ""]
+    if notes:
+        lines += ["Notes:"] + [f"  - {n}" for n in notes]
+    return "\n".join(lines) + "\n"

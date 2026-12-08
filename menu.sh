@@ -123,11 +123,12 @@ set_guild() {
 set_mode() {
   need_installed || return
   current="$(grep -E '^BACKUP_MODE=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d "'\"")"
-  echo "single     = ONE zip file with everything (recommended)"
+  echo "servers    = one zip PER SERVER, no parts (recommended)"
+  echo "single     = ONE zip with every server together"
   echo "per_server = one .tar.gz per server, split into parts (old way)"
-  echo "Current value: ${current:-single}"
-  read -rp "New mode (single / per_server): " m
-  case "$m" in single|per_server) ;; *) echo "Please type single or per_server."; return ;; esac
+  echo "Current value: ${current:-servers}"
+  read -rp "New mode (servers / single / per_server): " m
+  case "$m" in servers|single|per_server) ;; *) echo "Please type servers, single or per_server."; return ;; esac
   if grep -q '^BACKUP_MODE=' "$APP_DIR/.env"; then
     sed -i "s|^BACKUP_MODE=.*|BACKUP_MODE='$m'|" "$APP_DIR/.env"
   else
@@ -190,7 +191,7 @@ while true; do
   echo "  9) Set server (guild) ID - instant commands"
   echo " 10) Update from GitHub"
   echo " 11) Uninstall"
-  echo " 12) Backup mode (one zip / per server)"
+  echo " 12) Backup mode (zip per server / one zip / parts)"
   echo "  0) Exit"
   echo "=========================================="
   read -rp "Choose an option: " choice

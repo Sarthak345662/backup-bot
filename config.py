@@ -55,13 +55,14 @@ UPLOAD_PARALLEL = _int_env("UPLOAD_PARALLEL", 8, 1, 32)
 BACKUP_PART_MB = _int_env("BACKUP_PART_MB", 256, 32, 4096)
 BACKUP_LEVEL = _int_env("BACKUP_LEVEL", 1, 0, 9)   # 0 = no compression (fastest), 1 = fast ... 9 = smallest
 
-# BACKUP_MODE     : "single"     -> ONE .zip file with everything (all servers + panel)  [default]
+# BACKUP_MODE     : "servers"    -> ONE .zip PER SERVER (+ one for the panel), no parts, same Gofile folder  [default]
+#                   "single"     -> ONE .zip with everything (all servers + panel together)
 #                   "per_server" -> the old way: one .tar.gz per server, cut into parts
 # BACKUP_CHECKSUM : write a SHA-256 of the finished zip next to it (so you can check your download)
 # BACKUP_EXCLUDE : comma separated patterns that are left out of the zip, e.g. "*.log,logs,cache,node_modules"
-BACKUP_MODE = os.getenv("BACKUP_MODE", "single").strip().lower()
-if BACKUP_MODE not in ("single", "per_server"):
-    BACKUP_MODE = "single"
+BACKUP_MODE = os.getenv("BACKUP_MODE", "servers").strip().lower()
+if BACKUP_MODE not in ("servers", "single", "per_server"):
+    BACKUP_MODE = "servers"
 BACKUP_CHECKSUM = os.getenv("BACKUP_CHECKSUM", "true").strip().lower() not in ("0", "false", "no", "off")
 BACKUP_EXCLUDE = [p.strip() for p in os.getenv("BACKUP_EXCLUDE", "").split(",") if p.strip()]
 

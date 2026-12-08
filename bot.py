@@ -415,11 +415,17 @@ def result_embed(result: dict, prog: Progress, title: str, requester_id: int) ->
                            else "⚠️ Could not be set — the folder is NOT password protected"),
                     inline=False)
     if z:
-        embed.add_field(name="📦 ZIP file", value=f"`{z['name']}`\n**{human(z['size'])}** • {z['files']:,} files • "
+        embed.add_field(name="📦 Backup", value=f"`{z['name']}`\n**{human(z['size'])}** • {z['files']:,} files • "
                         f"{human(z['src'])} of data" + (f" • {z['saved_pct']:.0f}% smaller" if z["saved_pct"] >= 1 else ""),
                         inline=False)
         if z.get("sha256"):
             embed.add_field(name="🧪 SHA-256", value=f"`{z['sha256']}`", inline=False)
+        zl = result.get("zips") or []
+        if zl:
+            lines = [f"📦 `{x['name'][:55]}` — {human(x['size'])}" for x in zl[:10]]
+            if len(zl) > 10:
+                lines.append(f"…and {len(zl) - 10} more (see 00-BACKUP-INDEX.txt)")
+            embed.add_field(name="🗂️ Zip files in the folder", value="\n".join(lines)[:1024], inline=False)
         embed.add_field(name="📊 Summary", value=f"{ok}/{len(steps)} items • {fmt_dur(elapsed)}", inline=False)
     else:
         embed.add_field(name="📊 Summary",
@@ -594,11 +600,12 @@ async def cached_servers() -> list[dict]:
                        panel="Also back up the panel files + Wings config (+ database if configured). "
                              "Default: yes (no when you pick one server)",
                        only="Back up just ONE server (start typing its name)",
-                       mode="One zip file with everything (default) or the old way: one .tar.gz per server",
+                       mode="One zip per server (default), one zip with everything, or the old split .tar.gz parts",
                        level="How hard to compress: faster = bigger file")
 @app_commands.choices(
-    mode=[app_commands.Choice(name="📦 One ZIP file (recommended)", value="single"),
-          app_commands.Choice(name="🗂️ One .tar.gz per server (old way, split in parts)", value="per_server")],
+    mode=[app_commands.Choice(name="📦 One ZIP per server (recommended)", value="servers"),
+          app_commands.Choice(name="🧳 ONE zip with everything together", value="single"),
+          app_commands.Choice(name="🗂️ .tar.gz per server in parts (old way)", value="per_server")],
     level=[app_commands.Choice(name="⚡ No compression - fastest", value=0),
            app_commands.Choice(name="🚀 Fast (default)", value=1),
            app_commands.Choice(name="⚖️ Balanced", value=6),
@@ -629,7 +636,8 @@ async def backup(interaction: discord.Interaction, servers: bool = True, panel: 
         owners = [o for o in owner_ids() if o != interaction.user.id]
         extra = f" and **{len(owners)} owner(s)**" if owners else ""
         eff_mode = mode or C.BACKUP_MODE
-        what = "📦 **one ZIP file**" if eff_mode == "single" else f"🗂️ one archive per server • {C.UPLOAD_PARALLEL} uploads at once"
+        what = {"servers": "📦 **one ZIP per server**", "single": "🧳 **one ZIP with everything**"}.get(
+            eff_mode, f"🗂️ .tar.gz parts • {C.UPLOAD_PARALLEL} uploads at once")
         embed = note_embed(
             "🚀 Backup started",
             f"**{scope_text(servers, panel)}**" + (f" • only `{only[:40]}`" if only else "") + f" • {what}\n"
@@ -836,8 +844,8 @@ async def status_command(interaction: discord.Interaction):
     embed.add_field(name="🎮 Wings servers",
                     value=f"{len(found)} found • names {'✅ from Wings' if api_ok else '⚠️ API not reachable'}",
                     inline=True)
-    if C.BACKUP_MODE == "single":
-        embed.add_field(name="📦 Mode", value=f"One ZIP • level {C.BACKUP_LEVEL}"
+    if C.BACKUP_MODE in ("servers", "single"):
+        embed.add_field(name="📦 Mode", value=f"{'One ZIP per server' if C.BACKUP_MODE == 'servers' else 'One ZIP total'} • level {C.BACKUP_LEVEL}"
                         f"{' • SHA-256' if C.BACKUP_CHECKSUM else ''}", inline=True)
     else:
         embed.add_field(name="⚡ Mode", value=f"Per server • {C.BACKUP_PARALLEL} compressing • {C.UPLOAD_PARALLEL} uploads "
@@ -1039,13 +1047,14 @@ def help_page(key: str, level: str) -> discord.Embed:
     if key == "backup":
         e.title = "📦 Backups"
         e.description = (
-            "`/backup` — puts **everything into ONE zip file**: every server on this Wings node, the panel files, "
-            "the Wings config (and the database if you set it up). You download one file and unzip it — done.\n\n"
+            "`/backup` — makes **one complete zip for every server** on this Wings node (named after the server, "
+            "no parts) plus one zip for the panel files + Wings config (and the database if set up). "
+            "All zips land in the same Gofile folder — download only the ones you need.\n\n"
             "**Options**\n"
             "`only:<server>` — back up just one server (type its name)\n"
             "`servers:False` — panel only • `panel:False` — servers only\n"
             "`level:` — ⚡ no compression (fastest) … 🗜️ maximum (smallest)\n"
-            "`mode:` — One ZIP (default) or the old *one .tar.gz per server*\n\n"
+            "`mode:` — one zip per server (default) • one zip with everything • old split .tar.gz parts\n\n"
             "**How it works**\n"
             "🗜️ Files are streamed into the zip (permissions, empty folders and symlinks are kept)\n"
             "🧪 The zip is checked and gets a **SHA-256** checksum\n"
@@ -1106,10 +1115,10 @@ def help_page(key: str, level: str) -> discord.Embed:
     else:
         e.title = "✨ VPS Backup Bot"
         e.description = (
-            "Backs up every **Wings server**, the panel and Wings config into **one zip file** and uploads it "
-            "to a password-protected **Gofile** folder — with live animated progress and a Stop button.\n\n"
+            "Backs up every **Wings server** into its **own zip** (plus the panel and Wings config) and uploads them "
+            "to one password-protected **Gofile** folder — with live animated progress and a Stop button.\n\n"
             "**Quick start**\n"
-            "▫️ `/backup` — back everything up now (one zip)\n"
+            "▫️ `/backup` — back everything up now (one zip per server)\n"
             "▫️ `/backup only:<server>` — just one server\n"
             "▫️ `/schedule set hours:3` — do it automatically\n"
             "▫️ `/servers` — see what the bot found\n\n"
