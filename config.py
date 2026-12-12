@@ -78,3 +78,21 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 WEB_ENABLED = os.getenv("WEB_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0").strip() or "0.0.0.0"
 WEB_PORT = _int_env("WEB_PORT", 3000, 1, 65535)
+
+# ---- CPU limit + overload protection (see cpuguard.py) ----
+# CPU_LIMIT           : the backup may use at most this % of the whole VPS CPU (5-100, 100 = no limit)
+# GUARD_ENABLED       : watch the VPS; pause the backup when it is overloaded, continue when calm
+# GUARD_CPU_MAX       : pause when the whole-VPS CPU stays above this % ...
+# GUARD_RAM_MIN       : ... or when free RAM falls below this %
+# GUARD_LOAD_MAX      : optional: pause when load average per core is above this (0 = off)
+# GUARD_RESUME_SECONDS: the VPS must be calm this long before the backup continues
+# GUARD_MAX_PAUSE_MIN : give up when overloaded longer than this (0 = wait forever)
+CPU_LIMIT = _int_env("CPU_LIMIT", 20, 5, 100)
+GUARD_ENABLED = os.getenv("GUARD_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+GUARD_CPU_MAX = _int_env("GUARD_CPU_MAX", 90, 50, 100)
+GUARD_RAM_MIN = _int_env("GUARD_RAM_MIN", 8, 1, 50)
+GUARD_LOAD_MAX = _int_env("GUARD_LOAD_MAX", 0, 0, 50)
+GUARD_RESUME_SECONDS = _int_env("GUARD_RESUME_SECONDS", 20, 3, 600)
+GUARD_MAX_PAUSE_MIN = _int_env("GUARD_MAX_PAUSE_MIN", 120, 0, 1440)
+if GUARD_ENABLED and CPU_LIMIT < 100:      # few compressors at once, so the 20 % are not split into many bursts
+    BACKUP_PARALLEL = min(BACKUP_PARALLEL, max(1, int(_cpus * CPU_LIMIT / 100)))

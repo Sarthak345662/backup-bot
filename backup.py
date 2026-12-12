@@ -30,6 +30,7 @@ import requests
 from requests_toolbelt.multipart.encoder import MultipartEncoder, MultipartEncoderMonitor
 
 import config as C
+import cpuguard
 import wings
 
 INDEX_NAME = "00-BACKUP-INDEX.txt"
@@ -70,6 +71,11 @@ class Progress:
         self.items_total = 0          # "one zip per server" mode: how many zips, and how many are finished
         self.items_done = 0
         self.rate = 0.0               # smoothed bytes/s of the current phase
+        self.guard_state = "ok"       # ok | limited (CPU cap active) | paused (VPS overloaded)
+        self.guard_note = ""
+        self.guard_cpu = 0
+        self.guard_ram = 100
+        self.abort_reason = ""        # set when the guard stops the backup
         self._rate_t = 0.0
         self._rate_b = 0.0
 
@@ -182,6 +188,8 @@ def _tar_cmd(out: str, items: list[tuple[str, str]], extra_files: list[tuple[Pat
     level = min(9, max(1, _LEVEL_OVERRIDE["v"] or C.BACKUP_LEVEL))
     if shutil.which("pigz"):   # parallel gzip: uses several CPU cores
         threads = max(1, (os.cpu_count() or 2) // max(1, C.BACKUP_PARALLEL))
+        if C.GUARD_ENABLED and C.CPU_LIMIT < 100:
+            threads = max(1, int((os.cpu_count() or 1) * C.CPU_LIMIT / 100))
         compressor = f"pigz -{level} -p {threads}"
     else:
         compressor = f"gzip -{level}"
@@ -566,15 +574,16 @@ def run_backup(include_servers: bool, prog: Progress, include_panel: bool = True
     """Entry point used by the bot. mode: "servers" (one zip PER SERVER, default), "single" (ONE zip with
     everything) or "per_server" (old .tar.gz parts)."""
     mode = mode or C.BACKUP_MODE
-    if mode == "servers":
-        return run_server_zips(include_servers, prog, include_panel, level, only)
-    if mode == "single":
-        return run_single(include_servers, prog, include_panel, level, only)
-    _LEVEL_OVERRIDE["v"] = level or None
-    try:
-        return run_backup_parts(include_servers, prog, include_panel, only)
-    finally:
-        _LEVEL_OVERRIDE["v"] = None
+    with cpuguard.session(prog):
+        if mode == "servers":
+            return run_server_zips(include_servers, prog, include_panel, level, only)
+        if mode == "single":
+            return run_single(include_servers, prog, include_panel, level, only)
+        _LEVEL_OVERRIDE["v"] = level or None
+        try:
+            return run_backup_parts(include_servers, prog, include_panel, only)
+        finally:
+            _LEVEL_OVERRIDE["v"] = None
 
 
 def run_backup_parts(include_servers: bool, prog: Progress, include_panel: bool = True,
@@ -914,6 +923,7 @@ class ZipWriter:
             self.skip_notes.append(f"{path} ({str(err)[:60]})")
 
     def _tick(self, force: bool = False) -> None:
+        cpuguard.checkpoint(self.prog)
         if self.prog.cancel.is_set():
             raise Cancelled("cancelled")
         now = time.time()
@@ -1114,6 +1124,7 @@ def _sha256(path: Path, prog: Progress) -> str:
     done = 0
     with open(path, "rb") as fh:
         while True:
+            cpuguard.checkpoint(prog)
             if prog.cancel.is_set():
                 raise Cancelled("cancelled")
             b = fh.read(CHUNK * 4)

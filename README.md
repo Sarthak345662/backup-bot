@@ -2,6 +2,13 @@
 
 Discord bot that backs up **every server on your Wings node + the panel + the Wings config into ONE zip file** and uploads it to a password-protected **Gofile** folder. No panel database needed.
 
+## CPU limit + overload protection (new)
+
+- The backup uses **at most `CPU_LIMIT` % (default 20)** of the whole VPS CPU, on average: zip threads and `tar`/`pigz`/`gzip`/`mysqldump` are paused in tiny slices whenever they go over, and run at low CPU + disk priority.
+- The VPS is watched every second. If CPU stays above `GUARD_CPU_MAX` (90 %) or free RAM is under `GUARD_RAM_MIN` (8 %), the backup is **paused** (nothing is lost). It **continues by itself** after the VPS was calm for `GUARD_RESUME_SECONDS` (20 s). After `GUARD_MAX_PAUSE_MIN` (120) minutes of overload it stops.
+- You see it live in Discord and on the website ("Paused: the VPS is overloaded..."). Change the limit in the menu (option 15) or `.env`. `GUARD_LOAD_MAX` (load per core) is optional and off by default. On some container VPSes CPU/load numbers show the host - tune the values if it pauses too often.
+- Uploading to Gofile is network, not CPU, so it is not paused.
+
 ## Website (new)
 
 The bot also runs a website on **http://<vps-ip>:3000** (port: `WEB_PORT`). Its name, logo and tagline come from the Discord bot.

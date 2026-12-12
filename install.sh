@@ -133,6 +133,12 @@ ask BACKUP_PARALLEL "per_server mode only: archives compressed at the same time 
 ask UPLOAD_PARALLEL "per_server mode only: upload connections at the same time (1-32)" "8"
 ask BACKUP_PART_MB "per_server mode only: size of each upload part in MB (32-4096)" "256"
 echo
+echo "Safety: the backup may use at most CPU_LIMIT % of the VPS CPU, and it PAUSES by itself when the VPS is"
+echo "overloaded (CPU above 90% or free RAM under 8%) and continues when it is calm again."
+ask CPU_LIMIT "Max CPU the backup may use, in percent (5-100, 100 = no limit)" "20"
+ask GUARD_CPU_MAX "Pause the backup when the whole VPS CPU is above this percent" "90"
+ask GUARD_RAM_MIN "Pause the backup when free RAM is below this percent" "8"
+echo
 echo "Website: opens at http://<your-vps-ip>:PORT and is named after your bot."
 ask WEB_PORT "Website port" "3000"
 
@@ -160,6 +166,10 @@ umask 077
   echo "BACKUP_LEVEL=$(quote "$BACKUP_LEVEL")"
   echo "BACKUP_EXCLUDE=$(quote "$BACKUP_EXCLUDE")"
   echo "BACKUP_CHECKSUM='true'"
+  echo "CPU_LIMIT=$(quote "$CPU_LIMIT")"
+  echo "GUARD_ENABLED='true'"
+  echo "GUARD_CPU_MAX=$(quote "$GUARD_CPU_MAX")"
+  echo "GUARD_RAM_MIN=$(quote "$GUARD_RAM_MIN")"
   echo "WEB_ENABLED='true'"
   echo "WEB_HOST='0.0.0.0'"
   echo "WEB_PORT=$(quote "$WEB_PORT")"

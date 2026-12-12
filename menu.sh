@@ -152,6 +152,17 @@ web_admin() {
   esac
 }
 
+set_cpu() {
+  need_installed || return
+  current="$(grep -E '^CPU_LIMIT=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d "'\"")"
+  echo "The backup may use at most this % of the VPS CPU (it also pauses by itself when the VPS is overloaded)."
+  echo "Current value: ${current:-20}"
+  read -rp "New CPU limit 5-100: " c
+  if ! [[ "$c" =~ ^[0-9]+$ ]] || [ "$c" -lt 5 ] || [ "$c" -gt 100 ]; then echo "Please type a number from 5 to 100."; return; fi
+  if grep -q '^CPU_LIMIT=' "$APP_DIR/.env"; then sed -i "s|^CPU_LIMIT=.*|CPU_LIMIT='$c'|" "$APP_DIR/.env"; else echo "CPU_LIMIT='$c'" >> "$APP_DIR/.env"; fi
+  systemctl restart "$SERVICE" && echo "Saved and bot restarted."
+}
+
 web_url() {
   need_installed || return
   port="$(grep -E '^WEB_PORT=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d "'\"")"; port="${port:-3000}"
@@ -217,6 +228,7 @@ while true; do
   echo " 12) Backup mode (zip per server / one zip / parts)"
   echo " 13) Website admin (create / reset password)"
   echo " 14) Show website address"
+  echo " 15) CPU limit for backups"
   echo "  0) Exit"
   echo "=========================================="
   read -rp "Choose an option: " choice
@@ -236,6 +248,7 @@ while true; do
     12) set_mode; pause ;;
     13) web_admin; pause ;;
     14) web_url; pause ;;
+    15) set_cpu; pause ;;
     0) exit 0 ;;
     *) echo "Invalid option."; sleep 1 ;;
   esac

@@ -4,3 +4,4 @@ requests-toolbelt
 python-dotenv
 PyYAML
 aiohttp
+psutil

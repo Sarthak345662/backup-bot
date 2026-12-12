@@ -301,7 +301,7 @@
     const run = !!(S.snap && S.snap.running), live = S.snap && S.snap.live;
     $$('.livechip').forEach((c) => {
       c.hidden = !run || S.route === 'dashboard';
-      if (run && live) $('.lc-t', c).textContent = `Backup running \u2022 ${Math.round(live.percent * 100)}%`;
+      if (run && live) $('.lc-t', c).textContent = (live.guard && live.guard.state === 'paused' ? 'Backup paused' : 'Backup running') + ` \u2022 ${Math.round(live.percent * 100)}%`;
     });
   }
 
@@ -329,7 +329,7 @@
   function finished(s) {
     const l = s.last || {};
     S.result = { ok: !!l.ok, title: l.title || 'Backup', id: l.backup_id || null, error: l.error || '' };
-    toast(l.ok ? 'Backup finished. Link and password are ready.' : `Backup ${l.error === 'Stopped' ? 'stopped' : 'failed'}.`, l.ok ? 'ok' : 'bad');
+    toast(l.ok ? 'Backup finished. Link and password are ready.' : `Backup ${(l.error || '').startsWith('Stopped') ? 'stopped' : 'failed'}.`, l.ok ? 'ok' : 'bad');
     refreshBackups(); refreshOv();
   }
   async function refreshOv() { try { S.ov = await api('/api/overview'); if (S.route === 'dashboard') updateDash(); } catch { /* ignore */ } }
@@ -460,24 +460,29 @@
       } else {
         d.center.replaceChildren(h('div', null,
           h('div', { class: 'result-mark ' + (res.ok ? 'ok' : 'bad') }, ico(res.ok ? 'check' : 'x')),
-          h('div', { class: 'center-sub', style: { margin: '0 auto' } }, res.ok ? 'Backup ready' : (res.error === 'Stopped' ? 'Backup stopped' : 'Backup failed'))));
+          h('div', { class: 'center-sub', style: { margin: '0 auto' } }, res.ok ? 'Backup ready' : (res.error.startsWith('Stopped') ? 'Backup stopped' : 'Backup failed'))));
       }
     }
 
     if (state === 'idle') {
       setArc(0, false);
+      d.wrap.classList.remove('paused'); d.stage.classList.remove('warn');
       d.stage.textContent = S.ov && !S.ov.servers && S.opts.servers && !S.ov.wingsApi ? 'No servers found on this node.' : 'Ready when you are.';
-      d.stats.replaceChildren(h('span', null, S.ov && S.ov.disk ? `${bytes(S.ov.disk.free)} free for temporary files` : ''));
+      d.stats.replaceChildren(h('span', null, S.ov && S.ov.disk ? `${bytes(S.ov.disk.free)} free for temporary files` : ''), S.ov && S.ov.cpuLimit < 100 ? h('span', null, `Uses at most ${S.ov.cpuLimit}% CPU and pauses if the VPS is overloaded`) : null);
       d.phases.hidden = true; d.actions.replaceChildren();
     } else if (state === 'run' && live) {
       const pct = Math.round(live.percent * 100);
       setArc(live.percent, true);
       d.pct.firstChild.nodeValue = String(pct);
       d.sub.textContent = live.itemsTotal ? `Item ${Math.min(live.itemsDone + 1, live.itemsTotal)} of ${live.itemsTotal}` : (live.single ? '' : 'Compressing + uploading');
-      d.stage.textContent = live.stage;
+      const g = live.guard || {}, paused = g.state === 'paused';
+      d.wrap.classList.toggle('paused', paused);
+      d.stage.classList.toggle('warn', paused);
+      d.stage.textContent = paused ? g.note : live.stage;
       const st = [];
-      if (live.speed > 0) st.push(h('span', null, 'Speed ', h('b', { class: 'num' }, bytes(live.speed) + '/s')));
-      if (live.eta != null) st.push(h('span', null, 'Left ', h('b', { class: 'num' }, '~' + dur(live.eta))));
+      if (g.limit && g.limit < 100) st.push(h('span', null, 'CPU limit ', h('b', { class: 'num' }, g.limit + '%')));
+      if (!paused && live.speed > 0) st.push(h('span', null, 'Speed ', h('b', { class: 'num' }, bytes(live.speed) + '/s')));
+      if (!paused && live.eta != null) st.push(h('span', null, 'Left ', h('b', { class: 'num' }, '~' + dur(live.eta))));
       st.push(h('span', null, 'Time ', h('b', { class: 'num' }, dur(live.elapsed))));
       if (live.files) st.push(h('span', null, 'Files ', h('b', { class: 'num' }, live.files.toLocaleString())));
       d.stats.replaceChildren(...st);
@@ -490,7 +495,7 @@
       d.stopBtn.disabled = !!live.cancelling; d.stopBtn.lastChild.nodeValue = live.cancelling ? 'Stopping\u2026' : 'Stop backup';
     } else if (state === 'done') {
       setArc(res.ok ? 1 : (S.live ? S.live.percent : 0), true);
-      d.stage.textContent = res.ok ? 'Link and password are saved below.' : (res.error && res.error !== 'Stopped' ? res.error.slice(0, 160) : 'Nothing was uploaded.');
+      d.stage.textContent = res.ok ? 'Link and password are saved below.' : (res.error && res.error !== 'Stopped' ? res.error.slice(0, 200) : 'Nothing was uploaded.');
       d.stats.replaceChildren(); d.phases.hidden = true;
       if (!d.actions.querySelector('.again')) {
         d.actions.replaceChildren(h('button', { class: 'btn primary again', onclick: () => { S.result = null; updateDash(); } }, ico('play'), 'Back up again'),

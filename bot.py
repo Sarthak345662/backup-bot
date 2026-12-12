@@ -257,8 +257,12 @@ def progress_embed(p: Progress, title: str = "📦 Backup in progress", color: d
         stats.append(f"📤 {human(p.up_sent)} / {human(p.zip_bytes)}")
     if p.single and p.files:
         stats.append(f"📄 {p.files:,} files")
+    if live and C.GUARD_ENABLED and C.CPU_LIMIT < 100:
+        stats.append(f"🐢 CPU ≤ {C.CPU_LIMIT}%")
     if stats:
         desc += "\n" + "  •  ".join(stats)
+    if live and p.guard_state == "paused":
+        desc += f"\n⏸️ **{p.guard_note}**"
     embed = discord.Embed(title=title, description=desc,
                           color=color or (pulse(tick) if live else discord.Color.blurple()))
 
@@ -538,9 +542,12 @@ async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_m
         await upd
         prog.stage = "Cancelled"
         await push("stop", f"🛑 {title} cancelled", discord.Color.orange())
-        _last_run.update(finished=time.time(), ok=False, title=title, backup_id=None, error="Stopped")
-        webpanel.record_backup(None, prog, title, by_plain, False, "Stopped", mode)
-        await dm_many(notify_ids, content=f"🛑 {title} (started by {by_text}) was stopped. "
+        _last_run.update(finished=time.time(), ok=False, title=title, backup_id=None,
+                         error=("Stopped: " + prog.abort_reason) if prog.abort_reason else "Stopped")
+        webpanel.record_backup(None, prog, title, by_plain, False,
+                               ("Stopped: " + prog.abort_reason) if prog.abort_reason else "Stopped", mode)
+        why = f" because {prog.abort_reason}" if prog.abort_reason else ""
+        await dm_many(notify_ids, content=f"🛑 {title} (started by {by_text}) was stopped{why}. "
                                           "Nothing was uploaded or left on the disk.",
                       allowed_mentions=discord.AllowedMentions.none())
         store.record_backup({"time": time.time(), "ok": False, "error": "stopped", "title": title,
@@ -602,7 +609,9 @@ def _snapshot_prog(p: Progress) -> dict:
             "elapsed": int(time.time() - p.started), "files": p.files, "srcTotal": p.src_total,
             "srcRead": p.src_read, "zipBytes": p.zip_bytes, "upSent": p.up_sent, "uploaded": p.live_uploaded(),
             "itemsTotal": p.items_total, "itemsDone": p.items_done, "steps": steps,
-            "cancelling": p.cancel.is_set()}
+            "cancelling": p.cancel.is_set(),
+            "guard": {"state": p.guard_state, "note": p.guard_note, "cpu": p.guard_cpu, "ram": p.guard_ram,
+                      "limit": C.CPU_LIMIT if C.GUARD_ENABLED else 100}}
 
 
 def web_snapshot() -> dict:
@@ -627,6 +636,7 @@ async def web_overview() -> dict:
         "owners": len(C.OWNER_IDS),
         "schedule": ({"hours": s["hours"], "next": s["next_run"]} if s else None),
         "defaults": {"mode": C.BACKUP_MODE, "level": C.BACKUP_LEVEL},
+        "cpuLimit": C.CPU_LIMIT if C.GUARD_ENABLED else 100,
     }
 
 
