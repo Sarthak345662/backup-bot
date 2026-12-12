@@ -137,6 +137,29 @@ set_mode() {
   systemctl restart "$SERVICE" && echo "Saved and bot restarted."
 }
 
+web_admin() {
+  need_installed || return
+  cd "$APP_DIR" || return
+  echo "Website admins:"; ./venv/bin/python webpanel.py list
+  echo
+  echo "  1) Create a new admin    2) Reset a password    3) Delete an admin"
+  read -rp "Choose: " w
+  case "$w" in
+    1) ./venv/bin/python webpanel.py create-admin ;;
+    2) read -rp "Username: " u; ./venv/bin/python webpanel.py reset-password "$u" ;;
+    3) read -rp "Username: " u; ./venv/bin/python webpanel.py delete "$u" ;;
+    *) echo "Cancelled." ;;
+  esac
+}
+
+web_url() {
+  need_installed || return
+  port="$(grep -E '^WEB_PORT=' "$APP_DIR/.env" | head -n1 | cut -d= -f2- | tr -d "'\"")"; port="${port:-3000}"
+  ip="$(curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
+  echo "Website: http://$ip:$port"
+  echo "(open port $port in your VPS / cloud firewall if it does not load)"
+}
+
 update_bot() {
   need_installed || return
   if [ ! -d "$APP_DIR/.git" ]; then
@@ -192,6 +215,8 @@ while true; do
   echo " 10) Update from GitHub"
   echo " 11) Uninstall"
   echo " 12) Backup mode (zip per server / one zip / parts)"
+  echo " 13) Website admin (create / reset password)"
+  echo " 14) Show website address"
   echo "  0) Exit"
   echo "=========================================="
   read -rp "Choose an option: " choice
@@ -209,6 +234,8 @@ while true; do
     10) update_bot; pause ;;
     11) uninstall_bot; pause ;;
     12) set_mode; pause ;;
+    13) web_admin; pause ;;
+    14) web_url; pause ;;
     0) exit 0 ;;
     *) echo "Invalid option."; sleep 1 ;;
   esac

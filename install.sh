@@ -132,6 +132,9 @@ ask BACKUP_TMP_DIR "Temp folder where the zip is built (needs free space for you
 ask BACKUP_PARALLEL "per_server mode only: archives compressed at the same time (1-16)" "4"
 ask UPLOAD_PARALLEL "per_server mode only: upload connections at the same time (1-32)" "8"
 ask BACKUP_PART_MB "per_server mode only: size of each upload part in MB (32-4096)" "256"
+echo
+echo "Website: opens at http://<your-vps-ip>:PORT and is named after your bot."
+ask WEB_PORT "Website port" "3000"
 
 # ---------- write .env ----------
 umask 077
@@ -157,6 +160,9 @@ umask 077
   echo "BACKUP_LEVEL=$(quote "$BACKUP_LEVEL")"
   echo "BACKUP_EXCLUDE=$(quote "$BACKUP_EXCLUDE")"
   echo "BACKUP_CHECKSUM='true'"
+  echo "WEB_ENABLED='true'"
+  echo "WEB_HOST='0.0.0.0'"
+  echo "WEB_PORT=$(quote "$WEB_PORT")"
 } > .env
 chmod 600 .env
 echo
@@ -167,6 +173,18 @@ echo ">> Setting up Python virtual environment..."
 python3 -m venv venv
 ./venv/bin/pip install --upgrade pip >/dev/null
 ./venv/bin/pip install -r requirements.txt
+
+# ---------- website admin login (asked here, in the terminal) ----------
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+  ufw allow "${WEB_PORT:-3000}/tcp" >/dev/null 2>&1 && echo ">> Opened port ${WEB_PORT:-3000} in ufw."
+fi
+echo
+echo ">> Website admin account"
+if ! ./venv/bin/python webpanel.py list 2>/dev/null | grep -qE "owner|admin"; then
+  until ./venv/bin/python webpanel.py create-admin; do echo "Let's try again."; done
+else
+  echo "   (an admin already exists - use menu option 13 to add or reset one)"
+fi
 
 # ---------- run in background ----------
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -209,4 +227,5 @@ else
 fi
 
 echo
+echo "Website:  http://$(curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}'):${WEB_PORT:-3000}   (open this port in your cloud firewall too)"
 echo "Now open Discord and run  /backup  (the bot must share a server with you so it can DM you)."

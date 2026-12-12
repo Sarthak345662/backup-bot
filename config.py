@@ -71,3 +71,10 @@ MIGRATE_PATHS = [p.strip() for p in os.getenv("MIGRATE_PATHS", "").split(",") if
 
 # where admins + schedule are stored
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
+
+# ---- website (runs inside the bot, name + look come from the bot) ----
+# WEB_ENABLED : true/false   WEB_HOST : 0.0.0.0 = reachable on the VPS IP (use 127.0.0.1 behind nginx)
+# WEB_PORT    : default 3000 -> http://<vps-ip>:3000
+WEB_ENABLED = os.getenv("WEB_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0").strip() or "0.0.0.0"
+WEB_PORT = _int_env("WEB_PORT", 3000, 1, 65535)

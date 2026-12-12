@@ -1,13 +1,16 @@
 import asyncio
 import logging
 import shutil
+import socket
 import time
+from types import SimpleNamespace
 from typing import Optional
 
 import discord
 from discord import app_commands
 
 import config as C
+import webpanel
 import wings
 from backup import PHASES, Cancelled, Progress, human, run_backup
 from migrate import MigrationSession, parse_paths, DEFAULT_PATHS
@@ -66,6 +69,11 @@ class Bot(discord.Client):
             except discord.HTTPException:
                 log.exception("Global command sync failed")
         spawn(scheduler())
+        await webpanel.start_web(web_hooks())
+
+    async def close(self):
+        await webpanel.stop_web()
+        await super().close()
 
 
 intents = discord.Intents.default()
@@ -402,7 +410,8 @@ async def start_backup_job(channel, requester_id: int, include_servers: bool, ti
         raise
 
 
-def result_embed(result: dict, prog: Progress, title: str, requester_id: int) -> discord.Embed:
+def result_embed(result: dict, prog: Progress, title: str, requester_id: int,
+                 by_label: str | None = None) -> discord.Embed:
     steps = prog.steps
     ok = sum(1 for s in steps if s["status"] == "done")
     bad = [s for s in steps if s["status"] in ("failed", "skipped")]
@@ -431,7 +440,7 @@ def result_embed(result: dict, prog: Progress, title: str, requester_id: int) ->
         embed.add_field(name="📊 Summary",
                         value=f"{ok}/{len(steps)} backed up • {human(prog.uploaded)} • {fmt_dur(elapsed)}",
                         inline=False)
-    embed.add_field(name="👤 Started by", value=f"<@{requester_id}> • {title}", inline=False)
+    embed.add_field(name="👤 Started by", value=f"{by_label or f'<@{requester_id}>'} • {title}", inline=False)
     icons = {"OK": "✅", "SKIPPED": "⚠️", "FAILED": "❌"}
     rows = result.get("rows") or []
     if rows:
@@ -471,9 +480,11 @@ async def dm_many(user_ids: list[int], **kw) -> int:
 
 
 async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_msg, ch_msg,
-                      notify_ids, requester_id, mode=None, level=None, only=None):
+                      notify_ids, requester_id, mode=None, level=None, only=None, by_label=None):
     global _running, _current
     tick = 0
+    by_text = by_label or f"<@{requester_id}>"
+    by_plain = by_label or _user_label(requester_id)
 
     async def push(state: str = "run", heading: str | None = None, color=None):
         for msg, pub in ((dm_msg, False), (ch_msg, True)):
@@ -509,7 +520,9 @@ async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_m
                              "steps": len(prog.steps), "title": title, "by": requester_id,
                              "files": z.get("files"), "name": z.get("name"),
                              "took": int(time.time() - prog.started)})
-        reached = await dm_many(notify_ids, embed=result_embed(result, prog, title, requester_id),
+        bid = webpanel.record_backup(result, prog, title, by_plain, True, mode=mode)
+        _last_run.update(finished=time.time(), ok=True, title=title, backup_id=bid, error="")
+        reached = await dm_many(notify_ids, embed=result_embed(result, prog, title, requester_id, by_label),
                                 view=result_view(result))
         if reached == 0:
             log.error("backup finished but nobody could be DMed")
@@ -525,7 +538,9 @@ async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_m
         await upd
         prog.stage = "Cancelled"
         await push("stop", f"🛑 {title} cancelled", discord.Color.orange())
-        await dm_many(notify_ids, content=f"🛑 {title} (started by <@{requester_id}>) was stopped. "
+        _last_run.update(finished=time.time(), ok=False, title=title, backup_id=None, error="Stopped")
+        webpanel.record_backup(None, prog, title, by_plain, False, "Stopped", mode)
+        await dm_many(notify_ids, content=f"🛑 {title} (started by {by_text}) was stopped. "
                                           "Nothing was uploaded or left on the disk.",
                       allowed_mentions=discord.AllowedMentions.none())
         store.record_backup({"time": time.time(), "ok": False, "error": "stopped", "title": title,
@@ -536,7 +551,9 @@ async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_m
         await upd
         prog.stage = "Failed"
         await push("fail", f"❌ {title} failed", discord.Color.red())
-        await dm_many(notify_ids, content=f"❌ {title} (started by <@{requester_id}>) failed: `{str(e)[:1500]}`",
+        _last_run.update(finished=time.time(), ok=False, title=title, backup_id=None, error=str(e)[:300])
+        webpanel.record_backup(None, prog, title, by_plain, False, str(e), mode)
+        await dm_many(notify_ids, content=f"❌ {title} (started by {by_text}) failed: `{str(e)[:1500]}`",
                       allowed_mentions=discord.AllowedMentions.none())
         store.record_backup({"time": time.time(), "ok": False, "error": str(e)[:200], "title": title,
                              "by": requester_id})
@@ -544,6 +561,106 @@ async def _backup_job(prog, title, include_servers, include_panel, dm_user, dm_m
         _running = False
         _current = None
         await set_presence()
+
+
+# ---------- website hooks (used by webpanel.py) ----------
+_last_run: dict = {}                  # how the last backup ended (the website shows it)
+_web_servers: dict = {"t": 0.0, "servers": [], "notes": []}
+
+
+def _user_label(uid: int) -> str:
+    u = client.get_user(uid)
+    return f"{u.name} (Discord)" if u else f"Discord {uid}"
+
+
+def web_bot_info() -> dict:
+    u = client.user
+    if u is None:
+        return {"name": "Backup Bot", "avatar": "", "id": ""}
+    return {"name": u.name, "avatar": str(u.display_avatar.with_size(128).url), "id": str(u.id)}
+
+
+async def web_servers() -> tuple[list[dict], list[str]]:
+    """Servers on this node for the website (cached 20 s)."""
+    if time.time() - _web_servers["t"] < 20:
+        return _web_servers["servers"], _web_servers["notes"]
+    try:
+        found, notes = await asyncio.wait_for(asyncio.to_thread(wings.discover_servers), timeout=12)
+    except Exception as e:
+        return _web_servers["servers"], _web_servers["notes"] + [f"Could not read the servers ({str(e)[:60]})"]
+    slim = [{"uuid": x["uuid"], "name": x["name"], "state": x["state"]} for x in found]
+    _web_servers.update(t=time.time(), servers=slim, notes=notes)
+    return slim, notes
+
+
+def _snapshot_prog(p: Progress) -> dict:
+    steps = [{"name": s["name"][:80], "status": s["status"], "note": str(s.get("note", ""))[:90],
+              "fraction": round(float(s.get("fraction", 0.0)), 3), "kind": s.get("kind", "server")}
+             for s in p.steps[:300]]
+    return {"percent": round(p.percent(), 4), "stage": p.stage, "single": p.single, "phase": p.phase,
+            "phaseFrac": round(p.phase_frac, 3), "speed": p.speed(), "eta": p.eta(),
+            "elapsed": int(time.time() - p.started), "files": p.files, "srcTotal": p.src_total,
+            "srcRead": p.src_read, "zipBytes": p.zip_bytes, "upSent": p.up_sent, "uploaded": p.live_uploaded(),
+            "itemsTotal": p.items_total, "itemsDone": p.items_done, "steps": steps,
+            "cancelling": p.cancel.is_set()}
+
+
+def web_snapshot() -> dict:
+    prog = _current
+    return {"running": _running, "live": _snapshot_prog(prog) if (_running and prog) else None,
+            "last": dict(_last_run) or None}
+
+
+async def web_overview() -> dict:
+    found, notes = await web_servers()
+    try:
+        du = shutil.disk_usage(C.BACKUP_TMP_DIR or "/tmp")
+        disk = {"free": du.free, "total": du.total}
+    except OSError:
+        disk = None
+    s = store.schedule()
+    lat = client.latency
+    return {
+        "uptime": int(time.time() - START_TIME), "running": _running, "host": socket.gethostname(),
+        "servers": len(found), "wingsApi": not any("Wings API" in n for n in notes), "notes": notes[:5],
+        "disk": disk, "latency": round(lat * 1000) if lat == lat else None, "guilds": len(client.guilds),
+        "owners": len(C.OWNER_IDS),
+        "schedule": ({"hours": s["hours"], "next": s["next_run"]} if s else None),
+        "defaults": {"mode": C.BACKUP_MODE, "level": C.BACKUP_LEVEL},
+    }
+
+
+async def web_start_backup(opts: dict, who: str) -> str:
+    """Start a backup from the website. The link + password are saved on the site AND DMed to every owner."""
+    global _running, _current
+    if _running:
+        return "busy"
+    _running = True
+    try:
+        prog = Progress()
+        _current = prog
+        _last_run.clear()
+        owners = owner_ids()
+        spawn(_backup_job(prog, "Website backup", opts["servers"], opts["panel"], None, None, None,
+                          owners, owners[0] if owners else 0, opts["mode"], opts["level"], opts["only"],
+                          by_label=f"website \u2022 {who}"))
+        return "ok"
+    except BaseException:
+        _running = False
+        _current = None
+        raise
+
+
+def web_cancel() -> bool:
+    if _running and _current is not None:
+        _current.cancel.set()
+        return True
+    return False
+
+
+def web_hooks() -> SimpleNamespace:
+    return SimpleNamespace(bot_info=web_bot_info, overview=web_overview, servers=web_servers,
+                           snapshot=web_snapshot, start_backup=web_start_backup, cancel=web_cancel)
 
 
 # ---------- scheduler (auto backups) ----------
@@ -1192,4 +1309,5 @@ async def on_ready():
 if __name__ == "__main__":
     if not C.TOKEN or not C.OWNER_IDS:
         raise SystemExit("DISCORD_TOKEN and OWNER_IDS must be set in .env (run install.sh).")
+    webpanel.ensure_admin_interactive()      # first start in a terminal: asks for the website admin login
     client.run(C.TOKEN)

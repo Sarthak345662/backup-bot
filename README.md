@@ -2,6 +2,17 @@
 
 Discord bot that backs up **every server on your Wings node + the panel + the Wings config into ONE zip file** and uploads it to a password-protected **Gofile** folder. No panel database needed.
 
+## Website (new)
+
+The bot also runs a website on **http://<vps-ip>:3000** (port: `WEB_PORT`). Its name, logo and tagline come from the Discord bot.
+
+- Login: the admin is created in the terminal (installer, first `python bot.py`, or `./venv/bin/python webpanel.py create-admin`; menu option 13).
+- Start / stop a backup with a live animated ring, see every backup with **Gofile link + password**, list servers and back up one server.
+- **Appearance** page: colour presets or your own 3 colours, dark/light, animated background (aurora, particles, starfield, waves, gradient), background image (upload or URL), blur, darkness, card opacity, corner radius, font, tagline.
+- Backups started from the site are also DMed to the owner(s). Links and passwords are stored in `data/web.json` (mode 600).
+- `.env`: `WEB_ENABLED=true|false`, `WEB_HOST` (0.0.0.0, or 127.0.0.1 behind nginx), `WEB_PORT`. Open the port in your firewall (`ufw allow 3000/tcp`).
+- The site is plain HTTP. For internet use put it behind nginx + HTTPS or restrict the port to your IP.
+
 ## What's new (v2)
 
 - **One complete zip per server, no parts (default, `BACKUP_MODE=servers`).** Every server becomes its own `<server>-<id>-<time>.zip` (+ `panel-<host>-<time>.zip`), all in the same Gofile folder, each zip built → checked → uploaded → deleted before the next one, so the disk only holds ONE server's zip at a time. `mode:ONE zip with everything` (`BACKUP_MODE=single`) puts all servers together in a single `<host>-backup-<time>.zip`; it contains everything: `servers/<name>-<id>/`, `panel/`, `wings-config/`, `extra/`, `database/`, an index (`00-BACKUP-INDEX.txt`) and restore notes (`_info/`). Permissions, empty folders and symlinks are kept. Files bigger than 4 GB work (zip64).

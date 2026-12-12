@@ -3,3 +3,4 @@ requests
 requests-toolbelt
 python-dotenv
 PyYAML
+aiohttp
